@@ -1,0 +1,28 @@
+[package]
+name = "access-fake"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "A fake Cloudflare Access team on 127.0.0.1 for tests and dev runs: a keys endpoint and a signer."
+
+# Neither `access` nor jsonwebtoken, so its tokens are encoded and signed by other code than the
+# jsonwebtoken that checks them, and no feature unification can put this signer in an app's gate.
+[dependencies]
+# Makes the RSA keys, signs RS256, and hashes thumbprints, at the 1.18.1 three apps lock.
+aws-lc-rs = "1.18.1"
+# A JWT's base64url. 0.23 is in every lock beside 0.22, and no base64 type crosses the API.
+base64 = "0.23.1"
+# Claims, headers and the JWKS, at 1.0.151, so the apps that lock it need not move.
+serde_json = "1.0.151"
+# Serves the keys on a thread and runtime of its own, so a test's paused clock cannot stall it.
+wiremock = "0.6.5"
+
+[dev-dependencies]
+# `macros` and `rt` for `#[tokio::test]`: a `Team` starts inside a runtime.
+tokio = { version = "1.53.1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true
