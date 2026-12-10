@@ -6,8 +6,7 @@ version = 4
 name = "access"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
+ "access-fake",
  "http",
  "jsonwebtoken",
  "reqwest",
@@ -16,7 +15,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
- "wiremock",
 ]
 
 [[package]]
