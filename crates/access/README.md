@@ -1,6 +1,6 @@
 # access
 
-The gates of an app's pages. The app sits behind an identity-aware proxy and checks the proxy's word again itself, through a gate. cameo and notion-rss gate their admin pages with `AdminGate`. `PersonGate` is for pages that keep each person's data apart.
+The gates of an app's pages. The app sits behind an identity-aware proxy and checks the proxy's word again itself, through a gate. `AdminGate` is for an admin page. `PersonGate` is for pages that keep each person's data apart.
 
 Both gates decide every request in the same order:
 
@@ -16,7 +16,7 @@ What passes is an `Admission`. `Admission::Write` carries a `Write`, a proof tha
 - `Auth::Cloudflare(login)`: the JWT Cloudflare Access forwards in `Cf-Access-Jwt-Assertion`, verified against the team's keys (`cloudflare` module). The token must be RS256, `iss` must be the team's origin, `aud` must be the application's, and `exp` and `nbf` must hold, with 10 seconds of leeway. The gate reads no other claim. The Access application's Allow policy is the one check of who gets in, so a login that verifies is admitted whatever its email, or none. Keys are trusted for an hour and fetched at most once a minute.
 - `Auth::Skip`: no check, for a debug build with no proxy in front. A release build of the crate has no such variant.
 
-To add another way, add a variant and its module, and give its error a variant in `Refusal` with its status. An app that logs `{refusal}` and answers `refusal.status()` needs no change. An app that matches on `Refusal`, as cameo does to keep its own log text, gets a compile error at that match.
+To add another way, add a variant and its module, and give its error a variant in `Refusal` with its status. An app that logs `{refusal}` and answers `refusal.status()` needs no change. An app that matches on `Refusal`, as cameo and herald do to keep their own log text, gets a compile error at that match.
 
 ## Knowing who signed in
 
@@ -26,7 +26,7 @@ To add another way, add a variant and its module, and give its error a variant i
 - A token that fails a check is refused by that check. `PersonGate`'s docs name the one exception, a signed token whose `email` serde_json cannot read, which is `Malformed`, 401. Cloudflare signs no such token.
 - A login that verifies with no usable email is `PersonRefusal::NoEmail`, 403. Signing in again would bring the same token.
 - A service token never passes, since it has no `nbf`, which a login must carry.
-- There is no debug bypass, and no way to make a `Person` outside the crate. To develop or test without Cloudflare, verify against a fake team on plain http, which a debug build of the crate allows. `tests/support` here is one.
+- There is no debug bypass, and no way to make a `Person` outside the crate. To develop or test without Cloudflare, verify against a fake team on plain http, which a debug build of the crate allows. The garden's [`access-fake`](../access-fake) is one, which an app takes as a dev-dependency, and which this crate's own tests verify against.
 
 `PersonRefusal::Refused` wraps the `Refusal` of a check the two gates share. `Person`'s `Debug` prints `Person(..)`, so `{:?}` of a `Person` never prints the email. The request's own headers still carry it.
 
@@ -59,6 +59,8 @@ match family.admit(request.method(), request.headers()).await {
 `cloudflare::dev_team` reads a debug build's `*_DEV_TEAM`: exactly `http://127.0.0.1:<port>`, with at most one trailing `/`, never a name to resolve. It does not trim, and refuses a blank value. Its refusal text is fixed, and completes the app's own sentence. The app decides the variable's name, what blank means, and what a release build does with it. Only a build of `access` with debug assertions fetches from the URL it answers.
 
 The crate writes no log line. Every error is `Copy` and names only the check that failed. None quotes the token, its `kid`, an email, or text from the keys endpoint.
+
+An error's contract is its variant and what its text never holds: no byte of a token, a `kid`, an email, or text from the keys endpoint's answer. The wording of a text may change with any commit. An app that needs fixed text restates it under its own match, as herald does. The one fixed text is `dev_team`'s refusal.
 
 ## Depend on it
 
