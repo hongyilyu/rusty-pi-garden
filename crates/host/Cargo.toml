@@ -1,0 +1,47 @@
+[package]
+name = "host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The app's side of reeve's hosting contract: the socket systemd passes, READY=1, the stop, the exit codes, the journal's lines, and the version line."
+
+[features]
+default = ["serve", "clock"]
+# The socket systemd passes, the signals that stop the service, READY=1, and serving on axum.
+# Without it the crate is the exit codes, the arguments, the version line, the journal writer,
+# and the panic hook, for a crate such as herald-core that serves nothing.
+serve = ["dep:axum", "dep:listenfd", "dep:sd-notify", "dep:socket2", "dep:tokio"]
+# Clock, on jiff, which an app with no clock, such as inkback, need not build.
+clock = ["dep:jiff"]
+# For an app's own tests, from its [dev-dependencies]: the journal's capture, and a ListenAt made
+# from a path. cfg(test) in this crate never holds while an app's tests build.
+test-support = []
+
+[dependencies]
+# Serves the app's Router on the passed socket, or a debug build's port, until the stop.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
+# Clock's timestamp.
+jiff = { version = "0.2.37", default-features = false, features = ["std"], optional = true }
+# Reads LISTEN_FDS and LISTEN_PID, and takes the passed socket as a Unix listener.
+listenfd = { version = "1.0.2", optional = true }
+# READY=1.
+sd-notify = { version = "0.5.0", optional = true }
+# `all`, for SockRef::is_listener: is the passed socket listening?
+socket2 = { version = "0.6.5", features = ["all"], optional = true }
+# The listener, SIGTERM and SIGINT, the stop's channel, and the drain's timer.
+tokio = { version = "1.53.1", features = ["net", "signal", "sync", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true
+
+# Its own service and the checks that run it as systemd would, so it has a main of its own.
+[[test]]
+name = "service"
+harness = false
+required-features = ["serve"]

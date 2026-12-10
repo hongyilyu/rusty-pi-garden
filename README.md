@@ -7,6 +7,7 @@ The crates our Rust apps on the Pi share. A pattern two apps repeat grows here a
 | Crate | What it does | Used by |
 |---|---|---|
 | [`access`](crates/access) | Checks Cloudflare Access's JWT again in the app behind it, and gates the app's pages on it. | cameo, notion-rss |
+| [`host`](crates/host) | The app's side of reeve's hosting contract: the socket systemd passes, READY=1 and the stop, the exit codes, the journal's lines, and the version line. | none yet |
 
 ## Depend on a crate
 
