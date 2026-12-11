@@ -78,7 +78,7 @@ async fn serve(config: Config, socket: host::Socket) -> Result<(), StartError> {
 }
 ```
 
-The app places `StartError::Serve` on `Exit::Failure`, so a server that stops on its own never exits 0, which `Restart=on-failure` would leave down. `tests/service.rs` is a whole service written this way, run as systemd runs one.
+The app places `StartError::Serve` on `Exit::Failure`, so a server that stops on its own never exits 0, which `Restart=on-failure` would leave down. `tests/service/app.rs` is a whole service written this way, and `tests/service` runs it as systemd runs one.
 
 Each app keeps a unit test that maps every `Refusal` through its own error to its whole `<3>stopped: LISTEN_FDS: …` line and exit 78. Its debug build always has a fallback, so no test of its binary reaches the no-socket refusal. spotter, herald and cameo each added one when they took the crate.
 

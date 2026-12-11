@@ -1,0 +1,223 @@
+//! The service the checks run, built on the crate the way an app is. It reads its arguments, then
+//! the [`Scenario`] its check names, takes its socket, installs the signals, serves on the
+//! socket, sends READY=1, answers `/healthz`, and `/stall` late when a check names how late, and
+//! stops on SIGTERM or SIGINT as the scenario says, writing its lines through a [`Journal`]. It
+//! maps each of its own failures to a `<3>stopped:` line and an [`Exit`], as an app does, so a
+//! failing check quotes what broke.
+
+use std::env::VarError;
+use std::fmt;
+use std::io;
+use std::os::unix::net::UnixDatagram;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::get;
+use host::{
+    Args, Drain, Exit, Fallback, Journal, Priority, Signals, Socket, Version, quiet_panics,
+};
+
+/// What `--version` prints, and the end of the `listening` line.
+const VERSION: Version = Version::new("host-test", env!("CARGO_PKG_VERSION"), None);
+
+/// The service, in the order of `host::Socket::serve`'s docs.
+pub fn main() -> Exit {
+    quiet_panics(panicked);
+    match Args::parse(std::env::args_os().skip(1)) {
+        Args::Serve => {}
+        Args::Version => {
+            println!("{VERSION}");
+            return Exit::Clean;
+        }
+        Args::Usage => {
+            eprintln!("{}", VERSION.usage());
+            return Exit::Usage;
+        }
+    }
+    match Scenario::from_env().and_then(Scenario::run) {
+        Ok(()) => Exit::Clean,
+        Err(Stopped(exit, why)) => {
+            journal().line(Priority::Error, format_args!("stopped: {why}"));
+            exit
+        }
+    }
+}
+
+/// The service's one journal, `HOST_TEST_JOURNAL=command` for [`Journal::Command`].
+fn journal() -> Journal {
+    match std::env::var("HOST_TEST_JOURNAL").as_deref() {
+        Ok("command") => Journal::Command,
+        _ => Journal::Service,
+    }
+}
+
+/// The app's panic line, as cameo, herald and spotter write it.
+fn panicked() {
+    journal().line(
+        Priority::Error,
+        format_args!("a thread panicked; its message and location are not logged"),
+    );
+}
+
+/// Why the service stopped short of a clean stop: its exit, and the words of its `stopped` line.
+struct Stopped(Exit, String);
+
+/// A failure at `step` that a restart may pass.
+fn failed<E: fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Stopped {
+    move |error| Stopped(Exit::Failure, format!("{step}: {error}"))
+}
+
+/// What a check has the service do, named by `HOST_TEST_SCENARIO`.
+enum Scenario {
+    /// `lines`: a line at each priority, then exit 0.
+    Lines,
+    /// `panic`: a panic whose message would put a person's data in the journal.
+    Panic,
+    /// Unset, or a [`Stop`]'s name: serve, then stop as it says.
+    Serve(Stop),
+}
+
+/// What a serving service does from READY=1 to its exit.
+enum Stop {
+    /// `until-done`, `at-most-300ms` (also the scenario when none is named), or `at-most-60s`: on
+    /// a signal, `Serving::stop` with that drain. A signal during the stop is ignored (ruling 1).
+    Drain(Drain),
+    /// `term-at-ready`: SIGTERM to itself as soon as READY=1 is out, before anything awaits
+    /// [`Signals::recv`], then as `until-done`.
+    TermAtReady,
+    /// `second-signal-cuts`: on a signal, `Drain::UntilDone`, which a second signal cuts, as
+    /// `Signals::install`'s docs tell an app that wants one to.
+    SecondSignalCuts,
+    /// `drop`: on a signal, the `Serving` dropped without `Serving::stop`, then exit 0 on the
+    /// next signal.
+    Drop,
+}
+
+impl Scenario {
+    fn from_env() -> Result<Scenario, Stopped> {
+        Ok(match std::env::var("HOST_TEST_SCENARIO").as_deref() {
+            Ok("lines") => Scenario::Lines,
+            Ok("panic") => Scenario::Panic,
+            Ok("until-done") => Scenario::Serve(Stop::Drain(Drain::UntilDone)),
+            Ok("at-most-300ms") | Err(VarError::NotPresent) => {
+                Scenario::Serve(Stop::Drain(Drain::AtMost(Duration::from_millis(300))))
+            }
+            Ok("at-most-60s") => {
+                Scenario::Serve(Stop::Drain(Drain::AtMost(Duration::from_secs(60))))
+            }
+            Ok("term-at-ready") => Scenario::Serve(Stop::TermAtReady),
+            Ok("second-signal-cuts") => Scenario::Serve(Stop::SecondSignalCuts),
+            Ok("drop") => Scenario::Serve(Stop::Drop),
+            other => {
+                let why = format!("HOST_TEST_SCENARIO names no scenario: {other:?}");
+                return Err(Stopped(Exit::Config, why));
+            }
+        })
+    }
+
+    fn run(self) -> Result<(), Stopped> {
+        match self {
+            Scenario::Lines => {
+                journal().line(Priority::Info, format_args!("news"));
+                journal().line(Priority::Warning, format_args!("refused"));
+                journal().line(Priority::Error, format_args!("stopped"));
+                Ok(())
+            }
+            Scenario::Panic => panic!("someone@example.com squatted 140 kg"),
+            Scenario::Serve(stop) => start(stop),
+        }
+    }
+}
+
+fn start(stop: Stop) -> Result<(), Stopped> {
+    let fallback = match std::env::var("HOST_TEST_PORT") {
+        #[cfg(debug_assertions)]
+        Ok(port) => Fallback::loopback(
+            host::LoopbackPort::parse(&port)
+                .map_err(|refused| Stopped(Exit::Config, format!("HOST_TEST_PORT: {refused:?}")))?,
+        ),
+        _ => Fallback::none(),
+    };
+    let late = match std::env::var("HOST_TEST_STALL").as_deref() {
+        Err(VarError::NotPresent) => None,
+        Ok("1s") => Some(Duration::from_secs(1)),
+        Ok("30s") => Some(Duration::from_secs(30)),
+        other => {
+            let why = format!("HOST_TEST_STALL names no stall: {other:?}");
+            return Err(Stopped(Exit::Config, why));
+        }
+    };
+    let socket = Socket::from_process(fallback)
+        .map_err(|refusal| Stopped(Exit::Config, refusal.to_string()))?;
+    let runtime = tokio::runtime::Runtime::new().map_err(failed("runtime"))?;
+    runtime.block_on(serve(socket, stop, late))
+}
+
+/// Serves on `socket` until `stop`, with a `/stall` that answers `late` when there is one.
+async fn serve(socket: Socket, stop: Stop, late: Option<Duration>) -> Result<(), Stopped> {
+    let mut app = Router::new().route("/healthz", get(|| async {}));
+    if let Some(late) = late {
+        app = app.route("/stall", get(move || stall(late)));
+    }
+    let mut signals = Signals::install().map_err(failed("signals"))?;
+    let (mut serving, at) = socket.serve(app).await.map_err(failed("serve"))?;
+    host::ready(&signals).map_err(failed("ready"))?;
+    if let Stop::TermAtReady = stop {
+        terminate_itself()?;
+    }
+    journal().line(Priority::Info, format_args!("listening on {at}, {VERSION}"));
+    tokio::select! {
+        error = &mut serving => return Err(failed("serving")(error)),
+        () = signals.recv() => {}
+    }
+    journal().line(Priority::Info, format_args!("shutting down"));
+    announce("STOPPING=1\n");
+    match stop {
+        Stop::Drain(drain) => serving.stop(drain).await,
+        Stop::TermAtReady => serving.stop(Drain::UntilDone).await,
+        Stop::SecondSignalCuts => tokio::select! {
+            stopped = serving.stop(Drain::UntilDone) => stopped,
+            () = signals.recv() => Ok(()),
+        },
+        Stop::Drop => {
+            drop(serving);
+            signals.recv().await;
+            Ok(())
+        }
+    }
+    .map_err(failed("serving"))
+}
+
+/// Sends this process SIGTERM, as a check does, and returns once `kill` has sent it.
+fn terminate_itself() -> Result<(), Stopped> {
+    let pid = std::process::id().to_string();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .map_err(failed("kill"))?;
+    if !sent.success() {
+        return Err(failed("kill")(sent));
+    }
+    Ok(())
+}
+
+/// `/stall`: tells the check it holds the request, then answers `late`.
+async fn stall(late: Duration) -> &'static str {
+    announce("STALLING=1\n");
+    tokio::time::sleep(late).await;
+    "finished"
+}
+
+/// Sends `message` to the notify socket READY=1 went to, which the check reads, or writes why it
+/// could not.
+fn announce(message: &str) {
+    let sent = std::env::var_os("NOTIFY_SOCKET")
+        .ok_or_else(|| io::Error::other("NOTIFY_SOCKET is unset"))
+        .and_then(|notify| UnixDatagram::unbound()?.send_to(message.as_bytes(), notify));
+    if let Err(error) = sent {
+        journal().line(
+            Priority::Error,
+            format_args!("announcing {message:?}: {error}"),
+        );
+    }
+}

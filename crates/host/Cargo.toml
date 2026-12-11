@@ -37,7 +37,7 @@ socket2 = { version = "0.6.5", features = ["all"], optional = true }
 tokio = { version = "1.53.1", features = ["net", "signal", "sync", "time"], optional = true }
 
 [dev-dependencies]
-# What tests/service.rs adds to the features above: `rt-multi-thread` for its service's runtime,
+# What tests/service adds to the features above: `rt-multi-thread` for its service's runtime,
 # and `macros` for its `select!` on the server and the signals, listed although axum's `tokio`
 # feature turns it on too.
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
