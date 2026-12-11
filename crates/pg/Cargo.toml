@@ -16,5 +16,13 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 # The fixed texts of StoreError and OpenError.
 thiserror = "2.0.21"
 
+[dev-dependencies]
+# The real-server tests, all under tests/: an integration test links the same pg that pgtest
+# links, where a unit test in src/ would link a second copy.
+pgtest = { path = "../pgtest" }
+# `macros` for `#[tokio::test]`, `rt-multi-thread` for the tests that run an open beside a lock,
+# `time` for their waits.
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+
 [lints]
 workspace = true

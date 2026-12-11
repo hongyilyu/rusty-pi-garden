@@ -61,7 +61,7 @@ pg = { git = "https://github.com/hongyilyu/rusty-pi-garden", rev = "<commit>", o
 ssr = ["dep:pg"]
 ```
 
-An app without such a feature drops `optional` and the feature line.
+An app without such a feature drops `optional` and the feature line. Its tests take [`pgtest`](../pgtest) from the same `rev`.
 
 ## Decisions
 
@@ -93,3 +93,4 @@ The owner's judge ruled on each of these. A ruling's id is in brackets.
 - sqlx has no TLS feature and no `macros` [X5]. A TLS feature here would reach every app's release build, and `migrate!()` must resolve against the app's folder.
 - `assert_shipped` is here, not in pgtest [X6, E1]. It is a unit test's assertion over the app's own migrator, with no server.
 - No `bounded`, no `Lent` and no health ping [R6, R7]. The copies' signatures differ, so a shared one would have one caller, and the ping belongs to whichever crate takes the HTTP code.
+- The real-server tests are under `tests/` and reach PostgreSQL through pgtest [design]. pgtest depends on pg, so a unit test in `src/` would link a second copy of pg.
