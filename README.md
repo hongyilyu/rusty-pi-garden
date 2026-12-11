@@ -7,7 +7,8 @@ The crates our Rust apps on the Pi share. A pattern two apps repeat grows here a
 | Crate | What it does | Used by |
 |---|---|---|
 | [`access`](crates/access) | Checks Cloudflare Access's JWT again in the app behind it, and gates the app's pages on it. | No app yet. cameo, notion-rss, herald and spotter pin access-gate, its earlier home. |
-| [`access-fake`](crates/access-fake) | A fake Cloudflare Access team on 127.0.0.1 for tests and dev runs: a keys endpoint and a signer. | The `access` crate's tests |
+| [`access-fake`](crates/access-fake) | A fake Cloudflare Access team on 127.0.0.1 for tests and dev runs: a keys endpoint and a signer. | The `access` and `admin` crates' tests |
+| [`admin`](crates/admin) | The axum and Leptos glue around the gate: the front that runs it before routing, the Leptos site behind it, and the first-run setup page's router. | No app yet. cameo, herald and spotter each keep a copy. |
 
 ## Depend on a crate
 
