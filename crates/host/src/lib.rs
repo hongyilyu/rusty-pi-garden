@@ -30,7 +30,8 @@
 //!
 //! A crate that serves nothing, such as an app's core crate that only places its errors in
 //! [`Exit`], takes `default-features = false`, and `features = ["clock"]` if it uses `Clock`, as
-//! herald-core does.
+//! herald-core does. An app that serves but has no clock, such as inkback or testsvc, takes
+//! `default-features = false` and `features = ["serve"]`, so it does not build jiff.
 
 mod args;
 mod exit;
