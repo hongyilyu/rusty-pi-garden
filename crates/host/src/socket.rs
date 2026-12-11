@@ -51,7 +51,9 @@ enum Taken {
 ///
 /// [`Fallback::none`] exists in every build, so an app whose own debug assertions a profile
 /// turns off, while this crate keeps its own, still builds, as cameo's and herald's release lint
-/// does. The reverse, an app with debug assertions on a build of this crate without them, fails
+/// does. That binary still carries this crate's TCP code, which its `Fallback::none` never
+/// reaches; only a build of this crate without debug assertions, such as a release, has none.
+/// The reverse, an app with debug assertions on a build of this crate without them, fails
 /// to build at `Fallback::loopback`, so no release of this crate binds a port. That is also why
 /// the example is not a doctest: `cargo test --release` builds doctests with debug assertions
 /// on.

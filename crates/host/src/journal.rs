@@ -18,7 +18,9 @@
 //! through the writer. The app writes them itself.
 //!
 //! With the `test-support` feature, a test that calls `capture::start` reads every line its
-//! own thread writes, each with its `<N>` prefix in either mode.
+//! own thread writes, each with its `<N>` prefix in either mode. Cargo turns the feature on in
+//! the app's binary that `cargo test` builds for its integration tests too, where nothing calls
+//! `capture::start`, so every line still goes to stdout or stderr.
 
 use std::fmt;
 use std::io::Write;

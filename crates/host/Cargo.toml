@@ -17,7 +17,9 @@ serve = ["dep:axum", "dep:listenfd", "dep:sd-notify", "dep:socket2", "dep:tokio"
 # Clock, on jiff, which an app with no clock, such as inkback, need not build.
 clock = ["dep:jiff"]
 # For an app's own tests, from its [dev-dependencies]: the journal's capture, and a ListenAt made
-# from a path. cfg(test) in this crate never holds while an app's tests build.
+# from a path. cfg(test) in this crate never holds while an app's tests build. Cargo also turns it
+# on in the app's binary that `cargo test` builds for its integration tests, where it stays inert:
+# only a test thread calls capture::start.
 test-support = []
 
 [dependencies]
