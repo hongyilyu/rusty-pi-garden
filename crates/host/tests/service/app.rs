@@ -1,7 +1,7 @@
 //! The service the checks run, built on the crate the way an app is. It reads its arguments, then
 //! the [`Scenario`] its check names, takes its socket, installs the signals, serves on the
-//! socket, sends READY=1, answers `/healthz`, and `/stall` late when a check names how late, and
-//! stops on SIGTERM or SIGINT as the scenario says, writing its lines through a [`Journal`]. It
+//! socket, sends READY=1, answers `/healthz`, and `/stall` once its check releases it, and stops
+//! on SIGTERM or SIGINT as the scenario says, writing its lines through a [`Journal`]. It
 //! maps each of its own failures to a `<3>stopped:` line and an [`Exit`], as an app does, so a
 //! failing check quotes what broke.
 
@@ -9,6 +9,7 @@ use std::env::VarError;
 use std::fmt;
 use std::io;
 use std::os::unix::net::UnixDatagram;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -20,7 +21,7 @@ use host::{
 /// What `--version` prints, and the end of the `listening` line.
 const VERSION: Version = Version::new("host-test", env!("CARGO_PKG_VERSION"), None);
 
-/// The service, in the order of `host::Socket::serve`'s docs.
+/// The service: its arguments, then the scenario its check names.
 pub fn main() -> Exit {
     quiet_panics(panicked);
     match Args::parse(std::env::args_os().skip(1)) {
@@ -82,9 +83,9 @@ enum Stop {
     /// `until-done`, `at-most-300ms` (also the scenario when none is named), or `at-most-60s`: on
     /// a signal, `Serving::stop` with that drain. A signal during the stop is ignored (ruling 1).
     Drain(Drain),
-    /// `term-at-ready`: SIGTERM to itself as soon as READY=1 is out, before anything awaits
-    /// [`Signals::recv`], then as `until-done`.
-    TermAtReady,
+    /// `term-at-ready` or `int-at-ready`: SIGTERM or SIGINT, as `kill` names it, to itself as
+    /// soon as READY=1 is out, before anything awaits [`Signals::recv`], then as `until-done`.
+    AtReady(&'static str),
     /// `second-signal-cuts`: on a signal, `Drain::UntilDone`, which a second signal cuts, as
     /// `Signals::install`'s docs tell an app that wants one to.
     SecondSignalCuts,
@@ -105,7 +106,8 @@ impl Scenario {
             Ok("at-most-60s") => {
                 Scenario::Serve(Stop::Drain(Drain::AtMost(Duration::from_secs(60))))
             }
-            Ok("term-at-ready") => Scenario::Serve(Stop::TermAtReady),
+            Ok("term-at-ready") => Scenario::Serve(Stop::AtReady("-TERM")),
+            Ok("int-at-ready") => Scenario::Serve(Stop::AtReady("-INT")),
             Ok("second-signal-cuts") => Scenario::Serve(Stop::SecondSignalCuts),
             Ok("drop") => Scenario::Serve(Stop::Drop),
             other => {
@@ -138,32 +140,26 @@ fn start(stop: Stop) -> Result<(), Stopped> {
         ),
         _ => Fallback::none(),
     };
-    let late = match std::env::var("HOST_TEST_STALL").as_deref() {
-        Err(VarError::NotPresent) => None,
-        Ok("1s") => Some(Duration::from_secs(1)),
-        Ok("30s") => Some(Duration::from_secs(30)),
-        other => {
-            let why = format!("HOST_TEST_STALL names no stall: {other:?}");
-            return Err(Stopped(Exit::Config, why));
-        }
-    };
     let socket = Socket::from_process(fallback)
         .map_err(|refusal| Stopped(Exit::Config, refusal.to_string()))?;
     let runtime = tokio::runtime::Runtime::new().map_err(failed("runtime"))?;
-    runtime.block_on(serve(socket, stop, late))
+    runtime.block_on(serve(socket, stop))
 }
 
-/// Serves on `socket` until `stop`, with a `/stall` that answers `late` when there is one.
-async fn serve(socket: Socket, stop: Stop, late: Option<Duration>) -> Result<(), Stopped> {
+/// Serves on `socket` until `stop`, in the order of `host::Socket::serve`'s docs. When the check
+/// names a socket in `HOST_TEST_RELEASE`, `/stall` waits on it for the check's release.
+async fn serve(socket: Socket, stop: Stop) -> Result<(), Stopped> {
     let mut app = Router::new().route("/healthz", get(|| async {}));
-    if let Some(late) = late {
-        app = app.route("/stall", get(move || stall(late)));
+    if let Some(release) = std::env::var_os("HOST_TEST_RELEASE") {
+        let release = tokio::net::UnixDatagram::bind(release).map_err(failed("release"))?;
+        let release = Arc::new(release);
+        app = app.route("/stall", get(move || stall(Arc::clone(&release))));
     }
     let mut signals = Signals::install().map_err(failed("signals"))?;
     let (mut serving, at) = socket.serve(app).await.map_err(failed("serve"))?;
     host::ready(&signals).map_err(failed("ready"))?;
-    if let Stop::TermAtReady = stop {
-        terminate_itself()?;
+    if let Stop::AtReady(signal) = stop {
+        signal_itself(signal)?;
     }
     journal().line(Priority::Info, format_args!("listening on {at}, {VERSION}"));
     tokio::select! {
@@ -174,7 +170,7 @@ async fn serve(socket: Socket, stop: Stop, late: Option<Duration>) -> Result<(),
     announce("STOPPING=1\n");
     match stop {
         Stop::Drain(drain) => serving.stop(drain).await,
-        Stop::TermAtReady => serving.stop(Drain::UntilDone).await,
+        Stop::AtReady(_) => serving.stop(Drain::UntilDone).await,
         Stop::SecondSignalCuts => tokio::select! {
             stopped = serving.stop(Drain::UntilDone) => stopped,
             () = signals.recv() => Ok(()),
@@ -188,11 +184,12 @@ async fn serve(socket: Socket, stop: Stop, late: Option<Duration>) -> Result<(),
     .map_err(failed("serving"))
 }
 
-/// Sends this process SIGTERM, as a check does, and returns once `kill` has sent it.
-fn terminate_itself() -> Result<(), Stopped> {
+/// Sends this process `signal`, as `kill` names it and a check sends it, and returns once `kill`
+/// has sent it.
+fn signal_itself(signal: &str) -> Result<(), Stopped> {
     let pid = std::process::id().to_string();
     let sent = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
+        .args([signal, &pid])
         .status()
         .map_err(failed("kill"))?;
     if !sent.success() {
@@ -201,11 +198,20 @@ fn terminate_itself() -> Result<(), Stopped> {
     Ok(())
 }
 
-/// `/stall`: tells the check it holds the request, then answers `late`.
-async fn stall(late: Duration) -> &'static str {
+/// `/stall`: tells the check it holds the request, then answers once the check sends a datagram
+/// to `release`, which the service bound before READY=1, so no release is lost.
+async fn stall(release: Arc<tokio::net::UnixDatagram>) -> &'static str {
     announce("STALLING=1\n");
-    tokio::time::sleep(late).await;
-    "finished"
+    match release.recv(&mut [0; 16]).await {
+        Ok(_) => "finished",
+        Err(error) => {
+            journal().line(
+                Priority::Error,
+                format_args!("waiting for the release: {error}"),
+            );
+            "never released"
+        }
+    }
 }
 
 /// Sends `message` to the notify socket READY=1 went to, which the check reads, or writes why it

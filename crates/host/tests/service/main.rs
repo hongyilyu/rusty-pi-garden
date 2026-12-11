@@ -2,8 +2,8 @@
 //!
 //! This test is its own small service, in `app`, built on the crate the way an app is, and the
 //! checks that run it, here and in `harness`. Run with `HOST_TEST_ROLE=service`, it is the
-//! service. Run any other way, as `cargo test` runs it, it starts itself again as that service,
-//! once for each check, and checks what it does.
+//! service. Run any other way, as `cargo test` runs it, it runs the checks, each of which starts
+//! it again as that service and checks what it does.
 
 mod app;
 mod harness;
@@ -16,8 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use harness::{
-    DEADLINE, Passed, Running, Service, get_unix, joined, refused, run, run_dir, service_command,
-    short_path,
+    Passed, Running, Service, joined, refused, run, run_dir, service_command, short_path,
 };
 
 /// The checks only a debug build of the crate can run.
@@ -60,6 +59,10 @@ fn main() -> ExitCode {
         (
             "a SIGTERM right after READY=1 is a clean stop",
             sigterm_at_ready_is_clean,
+        ),
+        (
+            "a SIGINT right after READY=1 is a clean stop",
+            sigint_at_ready_is_clean,
         ),
         (
             "Drain::UntilDone waits for a stalled request through a second SIGTERM",
@@ -181,7 +184,7 @@ fn a_connected_socket_exits_78() {
 
 fn serves_and_stops_on_sigterm() {
     let mut service = Service::start(&[]);
-    let answer = get_unix(&service.socket, "/healthz");
+    let answer = service.get("/healthz");
     service.running.signal("-TERM");
     let outcome = service.running.exit();
     assert!(
@@ -198,39 +201,53 @@ fn sigint_stops_it() {
     assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
 }
 
-/// The service sends itself SIGTERM as soon as READY=1 is out, while nothing awaits
-/// `Signals::recv`, so the signal kills it unless the handlers were installed before.
 fn sigterm_at_ready_is_clean() {
-    let mut service = Service::start(&[("HOST_TEST_SCENARIO", "term-at-ready")]);
+    stops_cleanly_at_ready("term-at-ready");
+}
+
+fn sigint_at_ready_is_clean() {
+    stops_cleanly_at_ready("int-at-ready");
+}
+
+/// In `scenario`, the service sends itself a signal as soon as READY=1 is out, while nothing
+/// awaits `Signals::recv`, so the signal kills it unless its handler was installed before.
+/// `Signals::install` installs SIGTERM's and SIGINT's apart, so each has a scenario.
+fn stops_cleanly_at_ready(scenario: &str) {
+    let mut service = Service::start(&[("HOST_TEST_SCENARIO", scenario)]);
     let outcome = service.running.exit();
     outcome.wrote(0, &served_lines(service.socket.display()), "");
 }
 
+/// The second SIGTERM lands once the stop has begun, where ruling 1 has it ignored. The check
+/// holds the stalled request through it and only then releases it, so a drain that cuts the
+/// request, or a stop the second signal ends, fails while the check holds it.
 fn until_done_waits() {
-    let mut service = Service::start(&[
-        ("HOST_TEST_SCENARIO", "until-done"),
-        ("HOST_TEST_STALL", "1s"),
-    ]);
+    let mut service = Service::start(&[("HOST_TEST_SCENARIO", "until-done")]);
     let request = service.stall();
     service.running.signal("-TERM");
-    service.wait_for("STOPPING=1\n", "the service never announced its stop");
-    // The second lands during the stop, where ruling 1 has it ignored.
+    service.stopping();
     service.running.signal("-TERM");
+    service
+        .running
+        .stays_running("while the stop held the stalled request");
+    service.release();
     let outcome = service.running.exit();
     let answer = joined(request, &outcome);
     assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
     assert!(answer.ends_with("finished"), "{answer:?}, {outcome:?}");
 }
 
-/// The stall outlasts [`DEADLINE`], so a second signal that never reaches the app fails at it.
+/// The check never releases the stall, so a second signal that never reaches the app fails at
+/// [`harness::DEADLINE`], and a stop that ends before the second signal fails while the check
+/// holds it.
 fn a_second_signal_can_cut_the_drain() {
-    let mut service = Service::start(&[
-        ("HOST_TEST_SCENARIO", "second-signal-cuts"),
-        ("HOST_TEST_STALL", "30s"),
-    ]);
+    let mut service = Service::start(&[("HOST_TEST_SCENARIO", "second-signal-cuts")]);
     let request = service.stall();
     service.running.signal("-TERM");
-    service.wait_for("STOPPING=1\n", "the service never announced its stop");
+    service.stopping();
+    service
+        .running
+        .stays_running("before the second SIGTERM, in a drain only a signal cuts");
     service.running.signal("-TERM");
     let outcome = service.running.exit();
     let answer = joined(request, &outcome);
@@ -238,12 +255,10 @@ fn a_second_signal_can_cut_the_drain() {
     assert_eq!(answer, "", "{outcome:?}");
 }
 
-/// The stall outlasts [`DEADLINE`], so a drain that never cuts fails at it.
+/// The check never releases the stall, so a drain that never cuts fails at
+/// [`harness::DEADLINE`].
 fn at_most_cuts() {
-    let mut service = Service::start(&[
-        ("HOST_TEST_SCENARIO", "at-most-300ms"),
-        ("HOST_TEST_STALL", "30s"),
-    ]);
+    let mut service = Service::start(&[("HOST_TEST_SCENARIO", "at-most-300ms")]);
     let request = service.stall();
     service.running.signal("-TERM");
     let outcome = service.running.exit();
@@ -258,14 +273,18 @@ fn at_most_cuts() {
     );
 }
 
-/// The limit outlasts [`DEADLINE`], so a stop that always waits the whole limit fails at it.
+/// The limit outlasts [`harness::DEADLINE`], so a stop that always waits the whole limit fails at
+/// it. The check holds the stalled request into the stop and only then releases it, so a drain
+/// that cuts it sooner fails while the check holds it.
 fn at_most_lets_a_request_finish() {
-    let mut service = Service::start(&[
-        ("HOST_TEST_SCENARIO", "at-most-60s"),
-        ("HOST_TEST_STALL", "1s"),
-    ]);
+    let mut service = Service::start(&[("HOST_TEST_SCENARIO", "at-most-60s")]);
     let request = service.stall();
     service.running.signal("-TERM");
+    service.stopping();
+    service
+        .running
+        .stays_running("while a drain of 60 s held the stalled request");
+    service.release();
     let outcome = service.running.exit();
     let answer = joined(request, &outcome);
     assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
@@ -273,16 +292,15 @@ fn at_most_lets_a_request_finish() {
 }
 
 /// On SIGTERM the service drops its `Serving` without a stop, and a kept-alive connection must
-/// close: dropping it stops the server as `Serving::stop` does.
+/// close while the service still runs: dropping it stops the server as `Serving::stop` does.
 fn a_dropped_serving_stops() {
     let mut service = Service::start(&[("HOST_TEST_SCENARIO", "drop")]);
-    let mut client = UnixStream::connect(&service.socket)
-        .unwrap_or_else(|error| panic!("connecting to {}: {error}", service.socket.display()));
-    client
-        .set_read_timeout(Some(DEADLINE))
-        .expect("a read timeout");
-    write!(client, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .expect("sending the request");
+    let mut client = service.connect();
+    write!(client, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap_or_else(|error| {
+        service
+            .running
+            .fail(format_args!("sending the request: {error}"))
+    });
     // A byte at a time, so the read after the head is the connection's next byte, or its end.
     let mut head = Vec::new();
     let mut byte = [0];
@@ -290,8 +308,11 @@ fn a_dropped_serving_stops() {
         head.push(byte[0]);
     }
     service.running.signal("-TERM");
-    service.wait_for("STOPPING=1\n", "the service never announced its stop");
+    service.stopping();
     let after = client.read(&mut byte);
+    service
+        .running
+        .stays_running("after its Serving was dropped, before the second SIGTERM");
     service.running.signal("-TERM");
     let outcome = service.running.exit();
     let head = String::from_utf8_lossy(&head);
@@ -310,8 +331,6 @@ fn a_dropped_serving_stops() {
 /// fails is tried again on a new port, 3 times in all.
 #[cfg(debug_assertions)]
 fn a_debug_build_serves_on_its_fallback_port() {
-    let notify_path = short_path("notify");
-    let notify = harness::notify_socket(&notify_path);
     let mut tries = 1;
     let (mut running, addr) = loop {
         let port = TcpListener::bind("127.0.0.1:0")
@@ -320,9 +339,9 @@ fn a_debug_build_serves_on_its_fallback_port() {
             .port();
         let addr = format!("127.0.0.1:{port}");
         let env = [("HOST_TEST_PORT", addr.as_str())];
-        let mut running = Running::start(Passed::None, Some(&notify_path), &env, &[]);
+        let mut running = Running::start(Passed::None, &env, &[]);
         let otherwise = "the service never sent READY=1";
-        match running.notified(&notify, "READY=1\n", otherwise) {
+        match running.notified("READY=1\n", otherwise) {
             Ok(()) => break (running, addr),
             Err(lost)
                 if tries < 3
@@ -337,11 +356,12 @@ fn a_debug_build_serves_on_its_fallback_port() {
         }
     };
     let stream = std::net::TcpStream::connect(&addr)
-        .unwrap_or_else(|error| panic!("connecting to {addr}: {error}"));
+        .unwrap_or_else(|error| running.fail(format_args!("connecting to {addr}: {error}")));
     stream
-        .set_read_timeout(Some(DEADLINE))
+        .set_read_timeout(Some(harness::DEADLINE))
         .expect("a read timeout");
-    let answer = harness::request(stream, "/healthz");
+    let answer = harness::request(stream, "/healthz")
+        .unwrap_or_else(|error| running.fail(format_args!("sending GET /healthz: {error}")));
     running.signal("-TERM");
     let outcome = running.exit();
     assert!(
@@ -386,7 +406,7 @@ fn an_unwritable_line_is_dropped() {
                 .open("/dev/full")
                 .expect("opening /dev/full")
         };
-        let mut command = service_command(Passed::None, None, env, &[]);
+        let mut command = service_command(Passed::None, env, &[]);
         command.stdout(full()).stderr(full());
         let outcome = Running::spawn(command).exit();
         assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");

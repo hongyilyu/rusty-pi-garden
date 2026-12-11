@@ -2,7 +2,6 @@
 //! hands it at fd 3 and sets `LISTEN_FDS` and `LISTEN_PID` as systemd does, with a notify socket
 //! the check reads for READY=1 and the service's other notices, and what it did.
 
-use std::any::Any;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -15,6 +14,10 @@ use std::time::{Duration, Instant};
 
 /// How long a check waits on the service before it fails.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long [`Running::stays_running`] watches the service: a stop that should wait but ends on
+/// its own, such as a drain cut short or one a second signal ends, ends well inside it.
+const HOLD: Duration = Duration::from_secs(1);
 
 /// How often a check looks again while it waits.
 const POLL: Duration = Duration::from_millis(10);
@@ -41,20 +44,18 @@ pub enum Passed {
     Twice(OwnedFd),
 }
 
-/// This binary as the service, given `passed`, its READY=1 to `notify`, `env` besides, and
-/// `args` after the program name, with its stdout and stderr piped to the check.
+/// This binary as the service, given `passed`, `env` besides, and `args` after the program name,
+/// with its stdout and stderr piped to the check.
 pub fn service_command(
     passed: Passed,
-    notify: Option<&Path>,
     env: &[(&str, &str)],
     args: &[&str],
 ) -> std::process::Command {
     let mut command = std::process::Command::new("sh");
-    command.env_clear().env("HOST_TEST_ROLE", "service");
-    if let Some(notify) = notify {
-        command.env("NOTIFY_SOCKET", notify);
-    }
-    command.envs(env.iter().copied());
+    command
+        .env_clear()
+        .env("HOST_TEST_ROLE", "service")
+        .envs(env.iter().copied());
     let (script, stdin) = match passed {
         Passed::None => (r#"exec "$0" "$@""#, Stdio::null()),
         Passed::Once(socket) => (
@@ -82,6 +83,8 @@ pub struct Running {
     child: Child,
     /// How it was started, for [`Outcome`].
     command: String,
+    /// The socket its `NOTIFY_SOCKET` names, which the check reads.
+    notify: UnixDatagram,
     /// When the check sent its first signal.
     signaled: Option<Instant>,
 }
@@ -118,27 +121,32 @@ impl Drop for Running {
 }
 
 impl Running {
+    /// Starts `command` with a notify socket of its own, as systemd starts a `Type=notify`
+    /// unit. `command` holds this process's copy of any socket it passes, and goes with this
+    /// call, so once the service closes its own, a connection to the socket is refused.
     pub fn spawn(mut command: std::process::Command) -> Running {
+        let path = short_path("notify");
+        let notify = UnixDatagram::bind(&path).expect("binding the notify socket");
+        notify.set_read_timeout(Some(POLL)).expect("a read timeout");
+        command.env("NOTIFY_SOCKET", &path);
         let started = format!("{command:?}");
         let child = command.spawn().expect("starting the service");
         Running {
             child,
             command: started,
+            notify,
             signaled: None,
         }
     }
 
-    pub fn start(
-        passed: Passed,
-        notify: Option<&Path>,
-        env: &[(&str, &str)],
-        args: &[&str],
-    ) -> Running {
-        Running::spawn(service_command(passed, notify, env, args))
+    pub fn start(passed: Passed, env: &[(&str, &str)], args: &[&str]) -> Running {
+        Running::spawn(service_command(passed, env, args))
     }
 
-    /// Sends `signal`, as `kill` names it.
+    /// Sends `signal`, as `kill` names it, to the service, which must still be running. Once it
+    /// has been reaped its pid can be another process's, so the check fails instead.
     pub fn signal(&mut self, signal: &str) {
+        self.running(format_args!("before kill {signal}"));
         self.signaled.get_or_insert_with(Instant::now);
         let pid = self.child.id().to_string();
         let sent = std::process::Command::new("kill")
@@ -150,21 +158,41 @@ impl Running {
         }
     }
 
-    /// Waits for the service to send `expected` to `notify`, or gives what it did if it exits
-    /// first. Fails the check with `otherwise` if it sends anything else, or nothing by the
-    /// deadline.
-    pub fn notified(
-        &mut self,
-        notify: &UnixDatagram,
-        expected: &str,
-        otherwise: &str,
-    ) -> Result<(), Outcome> {
+    /// Fails the check if the service exits within [`HOLD`] from now, `when` naming the step.
+    pub fn stays_running(&mut self, when: &str) {
+        let held = Instant::now();
+        loop {
+            self.running(format_args!("{when}"));
+            if held.elapsed() >= HOLD {
+                return;
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Fails the check if the service has exited, `when` naming the step.
+    fn running(&mut self, when: fmt::Arguments<'_>) {
+        if self.exited().is_some() {
+            self.fail(format_args!("it had already exited {when}"));
+        }
+    }
+
+    /// Its status once it has exited. `Child::try_wait` keeps returning the status of a child it
+    /// has reaped, so this stays `Some` from then on.
+    fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().expect("waiting on the service")
+    }
+
+    /// Waits for the service to send `expected` to its notify socket, or gives what it did if it
+    /// exits first. Fails the check with `otherwise` if it sends anything else, or nothing by
+    /// the deadline.
+    pub fn notified(&mut self, expected: &str, otherwise: &str) -> Result<(), Outcome> {
         let waited = Instant::now();
         let mut buffer = [0; 256];
         loop {
             // Before the read, so a notice the service sent before it exited is read first.
-            let exited = self.child.try_wait().expect("waiting on the service");
-            match notify.recv(&mut buffer) {
+            let exited = self.exited();
+            match self.notify.recv(&mut buffer) {
                 Ok(n) if buffer[..n] == *expected.as_bytes() => return Ok(()),
                 Ok(n) => self.fail(format_args!(
                     "{otherwise}: it sent {:?}",
@@ -187,7 +215,7 @@ impl Running {
     pub fn exit(&mut self) -> Outcome {
         let waited = Instant::now();
         loop {
-            match self.child.try_wait().expect("waiting on the service") {
+            match self.exited() {
                 Some(status) => return self.outcome(status),
                 None if waited.elapsed() >= DEADLINE => {
                     self.fail(format_args!("still running after {DEADLINE:?}"))
@@ -198,7 +226,7 @@ impl Running {
     }
 
     /// Kills the service, and fails the check with `why` and what the service did.
-    fn fail(&mut self, why: fmt::Arguments<'_>) -> ! {
+    pub fn fail(&mut self, why: fmt::Arguments<'_>) -> ! {
         let _ = self.child.kill();
         let status = self.child.wait().expect("waiting on the service");
         let outcome = self.outcome(status);
@@ -226,20 +254,12 @@ impl Running {
 
 /// The service run with `args` and `env` and no socket.
 pub fn run(args: &[&str], env: &[(&str, &str)]) -> Outcome {
-    Running::start(Passed::None, None, env, args).exit()
+    Running::start(Passed::None, env, args).exit()
 }
 
 /// The service run with `passed`, expected to refuse it.
 pub fn refused(passed: Passed) -> Outcome {
-    Running::start(passed, None, &[], &[]).exit()
-}
-
-/// A notify socket bound at `path`, as systemd's is, for the service's READY=1 and its other
-/// notices.
-pub fn notify_socket(path: &Path) -> UnixDatagram {
-    let notify = UnixDatagram::bind(path).expect("binding the notify socket");
-    notify.set_read_timeout(Some(POLL)).expect("a read timeout");
-    notify
+    Running::start(passed, &[], &[]).exit()
 }
 
 /// The service passed a listening socket, from its READY=1 on.
@@ -247,7 +267,8 @@ pub struct Service {
     pub running: Running,
     /// The passed socket's path.
     pub socket: PathBuf,
-    notify: UnixDatagram,
+    /// Where `/stall` waits for the check's release.
+    release: PathBuf,
 }
 
 impl Service {
@@ -255,13 +276,13 @@ impl Service {
     pub fn start(env: &[(&str, &str)]) -> Service {
         let socket = short_path("http");
         let listener = UnixListener::bind(&socket).expect("binding the passed socket");
-        let notify_path = short_path("notify");
-        let notify = notify_socket(&notify_path);
-        let running = Running::start(Passed::Once(listener.into()), Some(&notify_path), env, &[]);
+        let release = short_path("release");
+        let mut command = service_command(Passed::Once(listener.into()), env, &[]);
+        command.env("HOST_TEST_RELEASE", &release);
         let mut service = Service {
-            running,
+            running: Running::spawn(command),
             socket,
-            notify,
+            release,
         };
         service.wait_for("READY=1\n", "the service never sent READY=1");
         service
@@ -269,55 +290,101 @@ impl Service {
 
     /// Waits for the service to send `expected`, or fails the check with `otherwise`.
     pub fn wait_for(&mut self, expected: &str, otherwise: &str) {
-        if let Err(outcome) = self.running.notified(&self.notify, expected, otherwise) {
+        if let Err(outcome) = self.running.notified(expected, otherwise) {
             panic!("{otherwise}: it exited: {outcome:?}");
         }
     }
 
-    /// `GET /stall` from a thread of its own, once the service holds the request. The thread
-    /// returns what came back.
-    pub fn stall(&mut self) -> JoinHandle<String> {
+    /// Waits until the service's stop has begun: it has announced STOPPING=1, and a new
+    /// connection to its socket is refused. axum drops its listener once the stop begins, before
+    /// it drains (axum 0.8.9 `src/serve/mod.rs`, `WithGracefulShutdown::run`).
+    pub fn stopping(&mut self) {
+        self.wait_for("STOPPING=1\n", "the service never announced its stop");
+        let waited = Instant::now();
+        loop {
+            match UnixStream::connect(&self.socket) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return,
+                Ok(_) if waited.elapsed() < DEADLINE => thread::sleep(POLL),
+                Ok(_) => self.running.fail(format_args!(
+                    "its socket still took connections {DEADLINE:?} after STOPPING=1"
+                )),
+                Err(error) => self.running.fail(format_args!(
+                    "connecting to {}: {error}",
+                    self.socket.display()
+                )),
+            }
+        }
+    }
+
+    /// A new connection to the passed socket, whose reads time out at the deadline.
+    pub fn connect(&mut self) -> UnixStream {
+        connect(&self.socket).unwrap_or_else(|error| {
+            self.running.fail(format_args!(
+                "connecting to {}: {error}",
+                self.socket.display()
+            ))
+        })
+    }
+
+    /// `GET path`, and what came back.
+    pub fn get(&mut self, path: &str) -> String {
+        let stream = self.connect();
+        request(stream, path).unwrap_or_else(|error| {
+            self.running
+                .fail(format_args!("sending GET {path}: {error}"))
+        })
+    }
+
+    /// `GET /stall` from a thread of its own, once the service holds the request, which it does
+    /// until [`Service::release`]. The thread returns what came back.
+    ///
+    /// Its read has no timeout: a client that gave up would end the request itself, and so end a
+    /// stop that should outlast [`DEADLINE`]. The service's exit ends the read, and the check ends
+    /// the service, at [`DEADLINE`] at the latest.
+    pub fn stall(&mut self) -> JoinHandle<io::Result<String>> {
         let socket = self.socket.clone();
-        let request = thread::spawn(move || get_unix(&socket, "/stall"));
+        let request = thread::spawn(move || request(UnixStream::connect(&socket)?, "/stall"));
         self.wait_for(
             "STALLING=1\n",
             "the /stall request never reached the service",
         );
         request
     }
+
+    /// Lets `/stall` answer. The service bound the socket `/stall` reads before READY=1, so the
+    /// release waits there until `/stall` reads it.
+    pub fn release(&mut self) {
+        let sent = UnixDatagram::unbound().and_then(|out| out.send_to(b"release", &self.release));
+        if let Err(error) = sent {
+            self.running.fail(format_args!("releasing /stall: {error}"));
+        }
+    }
+}
+
+/// A connection to the socket at `at`, whose reads time out at the deadline.
+fn connect(at: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(at)?;
+    stream.set_read_timeout(Some(DEADLINE))?;
+    Ok(stream)
 }
 
 /// `GET path` on `stream`, and what came back before the server closed it or the read timed
 /// out. A read that fails ends the answer; the check asserts what arrived.
-pub fn request(mut stream: impl Read + Write, path: &str) -> String {
+pub fn request(mut stream: impl Read + Write, path: &str) -> io::Result<String> {
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .expect("sending the request");
+    )?;
     let mut answer = String::new();
     let _ = stream.read_to_string(&mut answer);
-    answer
+    Ok(answer)
 }
 
-/// [`request`] over the socket at `at`, reading until the deadline at most.
-pub fn get_unix(at: &Path, path: &str) -> String {
-    let stream = UnixStream::connect(at)
-        .unwrap_or_else(|error| panic!("connecting to {}: {error}", at.display()));
-    stream
-        .set_read_timeout(Some(DEADLINE))
-        .expect("a read timeout");
-    request(stream, path)
-}
-
-/// What a client thread returned, or a failure that quotes its panic and what the service did.
-pub fn joined<T>(client: JoinHandle<T>, outcome: &Outcome) -> T {
-    client.join().unwrap_or_else(|panic: Box<dyn Any + Send>| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("a panic with no message");
-        panic!("the client failed: {message}: {outcome:?}")
-    })
+/// What a client thread's request got back, or a failure that quotes why it got nothing and
+/// what the service did.
+pub fn joined(client: JoinHandle<io::Result<String>>, outcome: &Outcome) -> String {
+    let answer = client
+        .join()
+        .unwrap_or_else(|_| panic!("the client thread panicked: {outcome:?}"));
+    answer.unwrap_or_else(|error| panic!("the request failed: {error}: {outcome:?}"))
 }
