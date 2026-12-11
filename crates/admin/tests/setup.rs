@@ -6,20 +6,22 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use access::Refusal;
+use access::cloudflare::{Check, KeysError, TokenError, VerifyError};
 use admin::setup::{
-    self, Field, GateField, MAX_FORM, Page, Refused, Serving, admit_save, fields, gate_said, one,
-    read_form, sent_to,
+    self, Field, GateField, MAX_FORM, Page, Refused, Serving, fields, gate_said, one, read_form,
+    sent_to,
 };
 use admin::{Covered, Csp};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{CONTENT_SECURITY_POLICY, HOST, ORIGIN};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_SECURITY_POLICY, HOST};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use leptos::nonce::Nonce;
-use support::{assert_gated, body_of, exchange, request};
+use support::{NO_SCRIPT, assert_gated, body_of, exchange, probe, request};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,21 @@ fn each_field_is_read_once_trimmed_and_a_missing_or_doubled_one_is_named() {
     assert_eq!(typed.get(Column::PublicBaseUrl), "a");
 }
 
+/// A pasted no-break space goes, as Unicode whitespace does. U+200B and U+FEFF are not
+/// whitespace, so they reach the app's parse.
+#[test]
+fn a_value_loses_the_unicode_whitespace_around_it_and_nothing_else() {
+    let (typed, wrong) = fields(
+        b"public_base_url=%C2%A0https%3A%2F%2Fh.test%E2%80%83\
+          &access_team_domain=%E2%80%8Bt.test&admin_aud=a%EF%BB%BF",
+        &SETUP,
+    );
+    assert_eq!(wrong, None);
+    assert_eq!(typed.get(Column::PublicBaseUrl), "https://h.test");
+    assert_eq!(typed.get(Column::AccessTeamDomain), "\u{200B}t.test");
+    assert_eq!(typed.get(Column::AdminAud), "a\u{FEFF}");
+}
+
 #[test]
 fn a_form_reads_only_the_fields_it_is_asked_for() {
     let (typed, wrong) = fields(
@@ -88,13 +105,15 @@ fn a_form_reads_only_the_fields_it_is_asked_for() {
 }
 
 #[tokio::test]
-async fn a_form_over_4_kib_is_not_read() {
+async fn a_form_over_4_kib_or_cut_short_is_not_read() {
     let just = vec![b'a'; MAX_FORM];
     assert_eq!(
         read_form(Body::from(just.clone())).await.as_deref(),
         Some(&just[..])
     );
     assert_eq!(read_form(Body::from(vec![b'a'; MAX_FORM + 1])).await, None);
+    let cut = futures_util::stream::iter([Ok("a=b"), Err(std::io::Error::other("cut short"))]);
+    assert_eq!(read_form(Body::from_stream(cut)).await, None);
 }
 
 fn hosts(sent: &[&str]) -> HeaderMap {
@@ -118,7 +137,13 @@ fn the_origin_sent_to_is_the_one_bare_host() {
         &[][..],
         &["h.test", "h.test"],
         &["h.test/admin"],
+        &["h.test/"],
+        &["h.test/a/.."],
+        &["h.test\\"],
         &["user@h.test"],
+        &["@h.test"],
+        &[":@h.test"],
+        &["h%2Etest"],
         &["h.test?x"],
         &["h.test#x"],
         &[""],
@@ -128,8 +153,8 @@ fn the_origin_sent_to_is_the_one_bare_host() {
     assert_eq!(one(&hosts(&["a", "b"]), &HOST), None);
 }
 
-/// A page that says what it saw, and builds the serving router on a POST, counting builds.
-/// A body of `fail` makes the build fail.
+/// A page that answers a GET with the nonce it was handed, and builds the serving router on a
+/// POST, counting builds. A body of `fail` makes the build fail.
 struct Counting {
     builds: Arc<AtomicUsize>,
 }
@@ -137,7 +162,8 @@ struct Counting {
 impl Page for Counting {
     async fn answer(&self, request: Request, serving: &Serving) -> Response {
         if request.method() != Method::POST {
-            return "the form".into_response();
+            let nonce = request.extensions().get::<Nonce>().map(ToString::to_string);
+            return format!("{} {}", request.method(), nonce.unwrap_or_default()).into_response();
         }
         let body = read_form(request.into_body()).await.unwrap();
         let builds = Arc::clone(&self.builds);
@@ -165,15 +191,6 @@ fn waiting() -> Router {
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 
-/// reeve's probe: `GET /healthz` with a Host of localhost, and no login.
-fn probe() -> Request {
-    let mut probe = request(Method::GET, "/healthz");
-    probe
-        .headers_mut()
-        .insert(HOST, HeaderValue::from_static("localhost"));
-    probe
-}
-
 fn post(body: &'static str) -> Request {
     Request::builder()
         .method(Method::POST)
@@ -182,45 +199,58 @@ fn post(body: &'static str) -> Request {
         .unwrap()
 }
 
+fn app(builds: &Arc<AtomicUsize>, csp: Csp) -> Router {
+    let page = Counting {
+        builds: Arc::clone(builds),
+    };
+    setup::router(waiting(), Covered::ADMIN, csp, page)
+}
+
 #[tokio::test]
 async fn before_a_save_the_page_answers_covered_paths_and_the_waiting_router_the_rest() {
     let builds = Arc::new(AtomicUsize::new(0));
-    let app = setup::router(
-        waiting(),
-        Covered::ADMIN,
-        Csp::NO_SCRIPT,
-        Counting {
-            builds: Arc::clone(&builds),
-        },
-    );
+    let app = app(&builds, Csp::NO_SCRIPT);
     let page = exchange(&app, request(Method::GET, "/admin/setup")).await;
-    assert_gated(&page, &Csp::NO_SCRIPT.header(&Nonce::new()));
-    assert_eq!(body_of(page).await, "the form");
+    assert_eq!(assert_gated(&page), NO_SCRIPT);
+    assert!(body_of(page).await.starts_with("GET "));
 
-    let health = exchange(&app, probe()).await;
-    assert_eq!(health.status(), StatusCode::OK);
-    assert!(!health.headers().contains_key(CONTENT_SECURITY_POLICY));
+    for method in [Method::GET, Method::POST] {
+        let health = exchange(&app, probe(method.clone())).await;
+        assert_eq!(health.status(), StatusCode::OK, "{method}");
+        assert!(!health.headers().contains_key(CONTENT_SECURITY_POLICY));
+    }
     let miss = exchange(&app, request(Method::GET, "/feeds")).await;
     assert_eq!(miss.status(), StatusCode::NOT_FOUND);
     assert_eq!(builds.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
+async fn the_page_gets_the_nonce_its_policy_names_and_a_head_as_its_get() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let app = app(&builds, Csp::none().scripts());
+    let page = exchange(&app, request(Method::GET, "/admin/setup")).await;
+    let policy = assert_gated(&page);
+    let said = body_of(page).await;
+    let nonce = said.strip_prefix("GET ").unwrap();
+    assert!(!nonce.is_empty(), "the page got no nonce");
+    assert!(
+        policy.contains(&format!("'nonce-{nonce}'")),
+        "{policy} does not name {nonce}"
+    );
+    let head = exchange(&app, request(Method::HEAD, "/admin/setup")).await;
+    assert_eq!(head.headers()[CONTENT_LENGTH], said.len().to_string());
+    assert_eq!(body_of(head).await, "");
+}
+
+#[tokio::test]
 async fn a_save_builds_the_serving_router_once_and_every_request_goes_to_it() {
     let builds = Arc::new(AtomicUsize::new(0));
-    let app = setup::router(
-        waiting(),
-        Covered::ADMIN,
-        Csp::NO_SCRIPT,
-        Counting {
-            builds: Arc::clone(&builds),
-        },
-    );
+    let app = app(&builds, Csp::NO_SCRIPT);
     let (first, second) = tokio::join!(exchange(&app, post("ok")), exchange(&app, post("ok")));
     assert_eq!(first.status(), StatusCode::SEE_OTHER);
     assert_eq!(second.status(), StatusCode::SEE_OTHER);
     assert_eq!(builds.load(Ordering::SeqCst), 1);
-    let health = exchange(&app, probe()).await;
+    let health = exchange(&app, probe(Method::GET)).await;
     assert_eq!(body_of(health).await, "serving");
     for path in ["/admin/setup", "/admin", "/healthz", "/feeds"] {
         let answer = exchange(&app, request(Method::GET, path)).await;
@@ -235,19 +265,12 @@ async fn a_save_builds_the_serving_router_once_and_every_request_goes_to_it() {
 #[tokio::test]
 async fn a_failed_save_leaves_the_page_and_a_save_again_builds() {
     let builds = Arc::new(AtomicUsize::new(0));
-    let app = setup::router(
-        waiting(),
-        Covered::ADMIN,
-        Csp::NO_SCRIPT,
-        Counting {
-            builds: Arc::clone(&builds),
-        },
-    );
+    let app = app(&builds, Csp::NO_SCRIPT);
     let failed = exchange(&app, post("fail")).await;
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_of(failed).await, "the build failed");
     let page = exchange(&app, request(Method::GET, "/admin/setup")).await;
-    assert_eq!(body_of(page).await, "the form");
+    assert!(body_of(page).await.starts_with("GET "));
     let saved = exchange(&app, post("ok")).await;
     assert_eq!(saved.status(), StatusCode::SEE_OTHER);
     assert_eq!(builds.load(Ordering::SeqCst), 2);
@@ -255,8 +278,6 @@ async fn a_failed_save_leaves_the_page_and_a_save_again_builds() {
 
 #[test]
 fn a_refusal_is_the_forms_fault_a_wrong_address_or_the_gates_own_status() {
-    use access::Refusal;
-    use access::cloudflare::{KeysError, VerifyError};
     type Said = Refused<Column, &'static str>;
     for (refused, status) in [
         (Said::Unreadable, StatusCode::BAD_REQUEST),
@@ -281,8 +302,6 @@ fn a_refusal_is_the_forms_fault_a_wrong_address_or_the_gates_own_status() {
 
 #[test]
 fn the_gates_refusal_is_said_with_the_field_it_is_about() {
-    use access::Refusal;
-    use access::cloudflare::{Check, KeysError, TokenError, VerifyError};
     let token = |error| Refusal::Cloudflare(VerifyError::Token(error));
     for (refusal, said, field) in [
         (
@@ -336,9 +355,13 @@ fn the_gates_refusal_is_said_with_the_field_it_is_about() {
     }
 }
 
+/// `Auth::Skip` admits a write with no login, and exists in a debug build only.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
-    use access::{AdminGate, Auth, Refusal};
+    use access::{AdminGate, Auth};
+    use admin::setup::admit_save;
+    use axum::http::header::ORIGIN;
     let gate = AdminGate::new(Auth::Skip, Url::parse("https://h.test").unwrap().origin());
     let from = |origin: &'static str| {
         let mut headers = HeaderMap::new();
@@ -350,17 +373,12 @@ async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
             .await
             .is_ok()
     );
-    // A gate admits a GET as a read, which a save never takes.
-    assert_eq!(
-        admit_save(&gate, &Method::GET, &from("https://h.test"))
-            .await
-            .unwrap_err(),
-        Refusal::CrossOrigin
-    );
-    assert_eq!(
-        admit_save(&gate, &Method::POST, &from("https://evil.example"))
-            .await
-            .unwrap_err(),
-        Refusal::CrossOrigin
-    );
+    for (method, origin) in [
+        (Method::POST, "https://evil.example"),
+        // A gate admits a GET as a read, which a save never takes.
+        (Method::GET, "https://h.test"),
+    ] {
+        let refused = admit_save(&gate, &method, &from(origin)).await.unwrap_err();
+        assert_eq!(refused, Refusal::CrossOrigin, "{method} {origin}");
+    }
 }

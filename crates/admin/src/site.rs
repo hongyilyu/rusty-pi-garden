@@ -42,6 +42,8 @@ const PKG: &str = "pkg";
 #[derive(Debug, Clone)]
 pub struct Site {
     options: LeptosOptions,
+    /// The folder whose `pkg/` holds the bundle, as the app gave it. `options` keeps it as text.
+    site_root: PathBuf,
     root: &'static str,
 }
 
@@ -58,7 +60,7 @@ impl Site {
     /// When `root` is not `""` and does not start with `/`, or ends with one.
     pub fn new(output_name: &'static str, site_root: &Path, root: &'static str) -> Site {
         assert!(
-            root.is_empty() || (root.starts_with('/') && !root.ends_with('/')),
+            root.is_empty() || crate::front::rooted(root),
             "a site's root is empty, or starts with / and does not end with one"
         );
         let options = LeptosOptions::builder()
@@ -66,7 +68,11 @@ impl Site {
             .site_root(site_root.to_string_lossy().into_owned())
             .site_pkg_dir(PKG)
             .build();
-        Site { options, root }
+        Site {
+            options,
+            site_root: site_root.to_path_buf(),
+            root,
+        }
     }
 
     /// The scripts that load the bundle and hydrate the page, for the `<head>` of the app's
@@ -80,7 +86,7 @@ impl Site {
     /// without its site, or with a bundle cut short, stops rather than report ready and serve
     /// pages that never hydrate. [`Site::router`] does not check it.
     pub fn check(&self) -> Result<(), MissingBundle> {
-        let folder = Path::new(&*self.options.site_root).join(PKG);
+        let folder = self.site_root.join(PKG);
         for extension in ["js", "wasm"] {
             let file = format!("{}.{extension}", self.options.output_name);
             match std::fs::metadata(folder.join(&file)) {
@@ -118,7 +124,7 @@ impl Site {
     where
         View: IntoView + 'static,
     {
-        let files = ServeDir::new(Path::new(&*self.options.site_root).join(PKG))
+        let files = ServeDir::new(self.site_root.join(PKG))
             .append_index_html_on_directories(false)
             .call_fallback_on_method_not_allowed(true)
             .fallback(not_found.into_service());

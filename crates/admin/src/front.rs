@@ -3,19 +3,16 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use access::{AdminGate, Admission, Write};
-
+use access::{AdminGate, Admission, Refusal, Write};
 use axum::Router;
 use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any_service;
 use http_body_util::BodyExt;
 use leptos::nonce::Nonce;
 use tower::ServiceExt;
@@ -28,7 +25,7 @@ pub trait Gate: Send + Sync + 'static {
     /// who sent it, or the proof of a write a handler spends.
     type Pass: Clone + Send + Sync + 'static;
     /// Why a request was refused.
-    type Refusal: Refused + Send + 'static;
+    type Refusal: Send + 'static;
 
     /// Admits a request with `method` and `headers`, or says why not.
     fn admit(
@@ -36,19 +33,11 @@ pub trait Gate: Send + Sync + 'static {
         method: &Method,
         headers: &HeaderMap,
     ) -> impl Future<Output = Result<Self::Pass, Self::Refusal>> + Send;
-}
 
-/// A gate's refusal: the status the front answers with an empty body.
-pub trait Refused {
-    /// The answer's status: 401 for a login that does not verify, 403 for a write from another
-    /// origin, 503 for a check the app could not make, as `access`'s refusals give them.
-    fn status(&self) -> StatusCode;
-}
-
-impl Refused for access::Refusal {
-    fn status(&self) -> StatusCode {
-        access::Refusal::status(self)
-    }
+    /// The status a front answers `refusal` with, with an empty body: 401 for a login that does
+    /// not verify, 403 for a write from another origin, 503 for a check the app could not make,
+    /// as `access`'s refusals give them.
+    fn status(refusal: &Self::Refusal) -> StatusCode;
 }
 
 /// What an [`AdminGate`] admitted, as the request carries it to its handler: the one [`Write`]
@@ -58,22 +47,31 @@ impl Refused for access::Refusal {
 pub struct Grant(Arc<Mutex<Option<Write>>>);
 
 impl Grant {
-    /// The write's proof, once: `None` for a read, and after the first take.
-    pub fn take(&self) -> Option<Write> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    /// The write's proof, once. A grant with none, as a read's has, or one already taken, is
+    /// [`Refusal::CrossOrigin`]: a write that no gate checked for its origin.
+    pub fn take(&self) -> Result<Write, Refusal> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or(Refusal::CrossOrigin)
     }
 }
 
 impl Gate for AdminGate {
     type Pass = Grant;
-    type Refusal = access::Refusal;
+    type Refusal = Refusal;
 
-    async fn admit(&self, method: &Method, headers: &HeaderMap) -> Result<Grant, access::Refusal> {
+    async fn admit(&self, method: &Method, headers: &HeaderMap) -> Result<Grant, Refusal> {
         let write = match AdminGate::admit(self, method, headers).await? {
             Admission::Write(write) => Some(write),
             Admission::Read => None,
         };
         Ok(Grant(Arc::new(Mutex::new(write))))
+    }
+
+    fn status(refusal: &Refusal) -> StatusCode {
+        refusal.status()
     }
 }
 
@@ -88,14 +86,15 @@ impl Covered {
     /// Access with `admin` and `admin/*`.
     pub const ADMIN: Covered = Covered::new(&["/admin"]);
 
-    /// The paths under `prefixes`. Each must start with `/` and not end with one, so a build
-    /// that names `/admin/` or `admin` fails where it names it, in a `const`.
+    /// The paths under `prefixes`. There is at least one, and each starts with `/`, does not end
+    /// with one, and is not `/` alone, so a build that names none, `/admin/`, or `admin` fails
+    /// where it names it, in a `const`.
     pub const fn new(prefixes: &'static [&'static str]) -> Covered {
+        assert!(!prefixes.is_empty(), "a front covers at least one prefix");
         let mut at = 0;
         while at < prefixes.len() {
-            let prefix = prefixes[at].as_bytes();
             assert!(
-                prefix.len() > 1 && prefix[0] == b'/' && prefix[prefix.len() - 1] != b'/',
+                rooted(prefixes[at]),
                 "a covered prefix starts with / and does not end with one"
             );
             at += 1;
@@ -110,6 +109,13 @@ impl Covered {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
     }
+}
+
+/// Whether `path` is a path under the site's top: it starts with `/`, does not end with one, and
+/// is not `/` alone, such as `/admin`.
+pub(crate) const fn rooted(path: &str) -> bool {
+    let path = path.as_bytes();
+    path.len() > 1 && path[0] == b'/' && path[path.len() - 1] != b'/'
 }
 
 /// The five headers on every answer a front gives, beside its [`Csp`]: the refusals, the
@@ -238,10 +244,12 @@ pub(crate) fn with_headers(mut answer: Response, csp: HeaderValue) -> Response {
 }
 
 /// `answer` with its body read whole when its length is not known, as a page Leptos streams is
-/// not, so the answer has a length. A body that fails part way is an empty 500, which the app
-/// does not hear of: the router behind the front made the body, and its own errors are its own.
+/// not, so the answer has a length. An answer that names its length, as a file from the bundle
+/// does, is left to stream. A body that fails part way is an empty 500, which the app does not
+/// hear of: the router behind the front made the body, and its own errors are its own.
 async fn whole(answer: Response) -> Response {
-    if answer.body().size_hint().exact().is_some() {
+    if answer.body().size_hint().exact().is_some() || answer.headers().contains_key(CONTENT_LENGTH)
+    {
         return answer;
     }
     let (parts, body) = answer.into_parts();
@@ -256,7 +264,7 @@ async fn whole(answer: Response) -> Response {
 ///
 /// A front answers a request in this order:
 ///
-/// 1. The [`Gate`]. A refusal is an empty answer with its [`Refused::status`], after one call to
+/// 1. The [`Gate`]. A refusal is an empty answer with its [`Gate::status`], after one call to
 ///    the callback the app gave, where the app writes its log line, since this crate writes none.
 /// 2. The router behind the gate, with what the gate admitted ([`Gate::Pass`]) and a fresh
 ///    [`Nonce`] in the request's extensions. A HEAD reaches the router as a GET, so the answer's
@@ -299,26 +307,23 @@ impl<G: Gate> Front<G> {
 
     /// `request` through the gate and then the router, in the order [`Front`] names.
     async fn answer(&self, mut request: Request) -> Response {
-        let nonce = Nonce::new();
-        let answer = match self.gate.admit(request.method(), request.headers()).await {
+        match self.gate.admit(request.method(), request.headers()).await {
             Err(refusal) => {
                 (self.refused)(&refusal);
-                refusal.status().into_response()
+                let answer = G::status(&refusal).into_response();
+                with_headers(answer, self.csp.header(&Nonce::new()))
             }
             Ok(pass) => {
-                if request.method() == Method::HEAD {
-                    *request.method_mut() = Method::GET;
-                }
-                let extensions = request.extensions_mut();
-                extensions.insert(pass);
-                extensions.insert(nonce.clone());
-                match self.router.clone().oneshot(request).await {
-                    Ok(answer) => whole(answer).await,
-                    Err(never) => match never {},
-                }
+                request.extensions_mut().insert(pass);
+                dressed(request, self.csp, |request| async move {
+                    match self.router.clone().oneshot(request).await {
+                        Ok(answer) => answer,
+                        Err(never) => match never {},
+                    }
+                })
+                .await
             }
-        };
-        with_headers(answer, self.csp.header(&nonce))
+        }
     }
 
     /// The front as a router of its own, which answers every request: for a router whose every
@@ -334,33 +339,54 @@ async fn answer<G: Gate>(State(front): State<Arc<Front<G>>>, request: Request) -
     front.answer(request).await
 }
 
+/// What a front, and the setup page, do with a request they answer: a fresh [`Nonce`] in its
+/// extensions, a HEAD made its GET, so the answer's length is the GET's, the answer read whole,
+/// and [`HEADERS`] with `csp` for that nonce. The router that called them drops a HEAD's body.
+pub(crate) async fn dressed<Answering, Answered>(
+    mut request: Request,
+    csp: Csp,
+    answer: Answering,
+) -> Response
+where
+    Answering: FnOnce(Request) -> Answered,
+    Answered: Future<Output = Response>,
+{
+    let nonce = Nonce::new();
+    if request.method() == Method::HEAD {
+        *request.method_mut() = Method::GET;
+    }
+    request.extensions_mut().insert(nonce.clone());
+    let answer = whole(answer(request).await).await;
+    with_headers(answer, csp.header(&nonce))
+}
+
 /// `public` with `front` in front of every path `covered` names: an outer router with no
-/// routes, whose fallback hands each request to `public`, and whose one layer sends a covered
-/// one to `front` instead, so the front sees every request before `public` picks a route.
-/// `Router::fallback` wraps its handler in a method router, and the layer sits inside it, so
-/// that router sets the length of every answer and drops a HEAD's body, the front's included.
+/// routes, whose fallback sends a covered request to `front` and any other to `public`
+/// untouched, so the front sees every request before `public` picks a route. The fallback is a
+/// handler, which axum wraps in a method router, so every answer gets its length and a HEAD's
+/// body is dropped, the front's included.
 pub fn mount<G: Gate>(public: Router, covered: Covered, front: Front<G>) -> Router {
-    let mounted = Arc::new(Mounted { covered, front });
     Router::new()
-        .fallback(any_service(public))
-        .layer(from_fn_with_state(mounted, gated::<G>))
+        .fallback(gated::<G>)
+        .with_state(Arc::new(Mounted {
+            public,
+            covered,
+            front,
+        }))
 }
 
 struct Mounted<G: Gate> {
+    public: Router,
     covered: Covered,
     front: Front<G>,
 }
 
-/// Every request: one `covered` names to the front, any other on to `next` untouched, with no
-/// header read.
-async fn gated<G: Gate>(
-    State(mounted): State<Arc<Mounted<G>>>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn gated<G: Gate>(State(mounted): State<Arc<Mounted<G>>>, request: Request) -> Response {
     if mounted.covered.covers(request.uri().path()) {
-        mounted.front.answer(request).await
-    } else {
-        next.run(request).await
+        return mounted.front.answer(request).await;
+    }
+    match mounted.public.clone().oneshot(request).await {
+        Ok(answer) => answer,
+        Err(never) => match never {},
     }
 }

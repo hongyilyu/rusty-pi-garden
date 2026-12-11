@@ -18,7 +18,8 @@ http-body-util = "0.1.5"
 # reads no longer loses the wakeup that ends a server render on a multi-thread runtime (leptos
 # issues 4673 and 4851), which left about 1 in 10 of herald's Status pages unanswered. One lock
 # serves an app's server and its bundle, so this floor moves both.
-leptos = "0.8.23"
+# `nonce` for the per-answer `Nonce`, which leptos_axum also turns on.
+leptos = { version = "0.8.23", features = ["nonce"] }
 leptos_axum = "0.8.10"
 thiserror = "2.0.21"
 # `OnceCell`, which holds the serving router a setup save builds.

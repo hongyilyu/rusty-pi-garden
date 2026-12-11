@@ -1,22 +1,21 @@
-//! The Leptos site: a page rendered behind a front carries the front's nonce, the bundle is
-//! served `no-store` with every miss the one 404, and a start finds a missing bundle.
+//! The Leptos site: a page rendered behind a front carries the front's nonce, a page reached
+//! around a front is refused, the bundle is served `no-store` with every miss the one 404, and
+//! a start finds a missing bundle.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use access::{AdminGate, Auth};
 use admin::{Covered, Csp, Front, MissingBundle, Site, mount};
 use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, LOCATION, ORIGIN};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, LOCATION};
 use axum::http::{Method, StatusCode};
 use leptos::prelude::*;
 use leptos_axum::{AxumRouteListing, generate_route_list};
 use leptos_router::components::{Route, Router as LeptosRouter, Routes};
 use leptos_router::path;
-use support::{body_of, exchange, request};
-use url::Url;
+use support::{Open, assert_gated, body_of, exchange, from_the_app, request};
 
 /// What the app's context hands its pages.
 #[derive(Clone)]
@@ -92,25 +91,33 @@ fn router(site: &Site) -> Router {
     )
 }
 
+/// The site's router behind a front that admits every request, in front of a public router that
+/// says it answered.
+fn behind_a_front(site: &Site) -> Router {
+    let front = Front::new(Open, router(site), Csp::HYDRATED, |_| {});
+    let public = Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "public") });
+    mount(public, Covered::ADMIN, front)
+}
+
+/// The value of the first `nonce` attribute in `page`.
+fn first_nonce(page: &str) -> &str {
+    page.split("nonce=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no script carries a nonce: {page}"))
+}
+
 #[tokio::test]
 async fn a_page_behind_the_front_runs_the_context_and_names_the_policys_nonce() {
     let root = site_root("page", &BUNDLE);
-    let site = site(&root);
-    let app = behind_a_front(&site);
+    let app = behind_a_front(&site(&root));
     let answer = exchange(&app, request(Method::GET, "/admin")).await;
     assert_eq!(answer.status(), StatusCode::OK);
-    let policy = answer.headers()[CONTENT_SECURITY_POLICY]
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let policy = assert_gated(&answer);
     let page = body_of(answer).await;
     assert!(page.contains("<p>hello</p>"), "{page}");
     assert!(page.contains("/admin/pkg/app.js"), "{page}");
-    let nonce = page
-        .split("nonce=\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or_else(|| panic!("no script carries a nonce: {page}"));
+    let nonce = first_nonce(&page);
     assert!(
         policy.contains(&format!("'nonce-{nonce}'")),
         "{policy} does not name {nonce}"
@@ -124,30 +131,41 @@ async fn a_page_behind_the_front_runs_the_context_and_names_the_policys_nonce() 
     );
 }
 
-/// The site's router behind an admin front that admits every request from the app's origin, in
-/// front of a public router that says it answered.
-fn behind_a_front(site: &Site) -> Router {
-    let gate = AdminGate::new(Auth::Skip, Url::parse("https://app.test").unwrap().origin());
-    let front = Front::new(gate, router(site), Csp::HYDRATED, |_| {});
-    let public = Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "public") });
-    mount(public, Covered::ADMIN, front)
+#[tokio::test]
+async fn a_head_of_a_page_has_its_gets_length_and_no_body() {
+    let root = site_root("page-head", &BUNDLE);
+    let app = behind_a_front(&site(&root));
+    let got = exchange(&app, request(Method::GET, "/admin")).await;
+    let length = got.headers()[CONTENT_LENGTH].clone();
+    let head = exchange(&app, request(Method::HEAD, "/admin")).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[CONTENT_LENGTH], length);
+    assert_eq!(body_of(head).await, "");
 }
 
-fn post_from_the_app(path: &str) -> axum::extract::Request {
-    let mut post = request(Method::POST, path);
-    post.headers_mut()
-        .insert(ORIGIN, "https://app.test".parse().unwrap());
-    post
+#[tokio::test]
+async fn a_page_or_server_function_reached_around_a_front_is_refused() {
+    let root = site_root("no-front", &BUNDLE);
+    let app = router(&site(&root));
+    for sent in [
+        request(Method::GET, "/admin"),
+        from_the_app(Method::POST, "/admin/api/inside"),
+    ] {
+        let path = sent.uri().path().to_owned();
+        let app = app.clone();
+        let answered = tokio::spawn(async move { exchange(&app, sent).await }).await;
+        assert!(answered.unwrap_err().is_panic(), "{path} was answered");
+    }
 }
 
 #[tokio::test]
 async fn a_server_function_is_reached_only_under_the_covered_prefix() {
     let root = site_root("server-fns", &BUNDLE);
     let app = behind_a_front(&site(&root));
-    let answer = exchange(&app, post_from_the_app("/admin/api/inside")).await;
+    let answer = exchange(&app, from_the_app(Method::POST, "/admin/api/inside")).await;
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(body_of(answer).await, "\"inside\"");
-    let answer = exchange(&app, post_from_the_app("/api/outside")).await;
+    let answer = exchange(&app, from_the_app(Method::POST, "/api/outside")).await;
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
     assert_eq!(body_of(answer).await, "public");
 }
@@ -185,10 +203,36 @@ async fn the_bundle_is_no_store_and_every_miss_is_the_one_404() {
     }
     // A page's path by a method its route does not take, behind a front: the one 404, with no
     // `Allow`, as every miss.
-    let answer = exchange(&behind_a_front(&site(&root)), post_from_the_app("/admin")).await;
+    let answer = exchange(
+        &behind_a_front(&site(&root)),
+        from_the_app(Method::POST, "/admin"),
+    )
+    .await;
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
     assert!(!answer.headers().contains_key("allow"));
     assert_eq!(body_of(answer).await, "");
+}
+
+/// spotter's family site: at the top, behind a front that answers every request.
+#[tokio::test]
+async fn a_site_at_the_top_serves_its_bundle_under_pkg() {
+    let root = site_root("top", &BUNDLE);
+    let site = Site::new("app", &root, "");
+    let app = Front::new(Open, router(&site), Csp::HYDRATED, |_| {}).router();
+    let answer = exchange(&app, request(Method::GET, "/pkg/app.js")).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.headers()[CACHE_CONTROL], "no-store");
+    let page = body_of(exchange(&app, request(Method::GET, "/admin")).await).await;
+    assert!(page.contains("\"/pkg/app.js\""), "{page}");
+    assert!(!page.contains("/admin/pkg/"), "{page}");
+}
+
+#[tokio::test]
+async fn the_router_serves_without_checking_the_bundle() {
+    let root = site_root("no-bundle", &[]);
+    let app = router(&site(&root));
+    let answer = exchange(&app, request(Method::GET, "/admin/pkg/app.js")).await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
 }
 
 #[test]
@@ -239,7 +283,8 @@ fn a_missing_empty_or_odd_bundle_file_is_named_with_the_folder() {
 }
 
 #[test]
-#[should_panic(expected = "a site's root is empty, or starts with / and does not end with one")]
 fn a_root_with_a_trailing_slash_is_refused() {
-    let _ = Site::new("app", Path::new("site"), "/admin/");
+    let refused = std::panic::catch_unwind(|| Site::new("app", Path::new("site"), "/admin/"));
+    let message = *refused.unwrap_err().downcast::<&str>().unwrap();
+    assert!(message.contains("root"), "{message}");
 }

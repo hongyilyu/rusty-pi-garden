@@ -39,7 +39,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use access::cloudflare::{Check, TokenError, VerifyError};
-use access::{AdminGate, Admission, Refusal, Write};
+use access::{AdminGate, Refusal, Write};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -47,12 +47,11 @@ use axum::http::header::HOST;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use http_body_util::{BodyExt, Limited};
-use leptos::nonce::Nonce;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 use url::{Origin, Url};
 
-use crate::front::{Covered, Csp, with_headers};
+use crate::front::{Covered, Csp, Gate, dressed};
 
 /// An app's first-run setup page: what answers a covered request before a save.
 pub trait Page: Send + Sync + 'static {
@@ -65,9 +64,11 @@ pub trait Page: Send + Sync + 'static {
 pub struct Serving(OnceCell<Router>);
 
 impl Serving {
-    /// The serving router built by `build`, once. While one build runs, another save's waits
-    /// for it, and takes its router when it succeeds or runs its own build when it fails, so a
-    /// failed save leaves nothing behind and a save again converges.
+    /// Builds the serving router with `build`, once. While one build runs, another save's waits
+    /// for it: when it succeeds, the other save returns `Ok` and its own `build` never runs, and
+    /// when it fails, the other save runs its own. A failed build leaves no router, so a save
+    /// again tries again. It may leave the settings row written, so `build` must be one a save
+    /// can run again: it inserts the row, or reads the one already there.
     pub async fn start<E, Build, Built>(&self, build: Build) -> Result<(), E>
     where
         Build: FnOnce() -> Built,
@@ -77,9 +78,12 @@ impl Serving {
     }
 }
 
-/// The router while the settings table has no row, as the module's table shows: `page` for each path
-/// `covered` names, under `csp`, and `waiting` for every other path, until a save builds the
-/// serving router.
+/// The router while the settings table has no row, as the module's table shows: `page` for each
+/// path `covered` names, under `csp`, and `waiting` for every other path, until a save builds the
+/// serving router. The page's request carries the nonce `csp` names, and a HEAD reaches it as
+/// its GET, as behind a [`crate::Front`]. A setup page is a plain form, so `csp` is usually
+/// [`Csp::NO_SCRIPT`], or `Csp::none().styles().images()` for one that links its stylesheet and
+/// icon.
 pub fn router<P: Page>(waiting: Router, covered: Covered, csp: Csp, page: P) -> Router {
     let setup = Arc::new(Setup {
         waiting,
@@ -106,8 +110,9 @@ async fn dispatch<P: Page>(State(setup): State<Arc<Setup<P>>>, request: Request)
     let router = match setup.serving.0.get() {
         Some(serving) => serving,
         None if setup.covered.covers(request.uri().path()) => {
-            let answer = setup.page.answer(request, &setup.serving).await;
-            return with_headers(answer, setup.csp.header(&Nonce::new()));
+            let page = &setup.page;
+            let serving = &setup.serving;
+            return dressed(request, setup.csp, |request| page.answer(request, serving)).await;
         }
         None => &setup.waiting,
     };
@@ -201,27 +206,25 @@ pub fn one<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a HeaderVa
 
 /// `https://{Host}`, the origin the request was sent to, when its one `Host` is a bare host and
 /// port: through the tunnel, the hostname the browser asked for. `None` for no `Host`, two, or
-/// one with a user, a path, a query, or a fragment.
+/// one that holds anything but a host and a port. The `Host` is read as sent, before the URL
+/// parse, which would turn `h.test/`, `@h.test`, `h.test\` and `h%2Etest` into `https://h.test`.
 pub fn sent_to(headers: &HeaderMap) -> Option<Origin> {
     let host = one(headers, &HOST)?.to_str().ok()?;
-    let url = Url::parse(&format!("https://{host}")).ok()?;
-    let bare = url.username().is_empty() && url.password().is_none();
-    (bare && url.path() == "/" && url.query().is_none() && url.fragment().is_none())
-        .then(|| url.origin())
+    if host.is_empty() || host.contains(['/', '\\', '@', '?', '#', '%']) {
+        return None;
+    }
+    Some(Url::parse(&format!("https://{host}")).ok()?.origin())
 }
 
 /// The post's admission by `gate`, the gate built from the form: its write, or why not. A POST
 /// that a gate admitted as a read would not have been checked for its origin, so it is refused as
-/// a write from elsewhere.
+/// a write from elsewhere, as [`crate::Grant::take`] refuses one.
 pub async fn admit_save(
     gate: &AdminGate,
     method: &Method,
     headers: &HeaderMap,
 ) -> Result<Write, Refusal> {
-    match gate.admit(method, headers).await? {
-        Admission::Write(write) => Ok(write),
-        Admission::Read => Err(Refusal::CrossOrigin),
-    }
+    Gate::admit(gate, method, headers).await?.take()
 }
 
 /// Why a save was refused before it wrote anything: `F` names the app's fields, and `E` is its
@@ -243,7 +246,8 @@ pub enum Refused<F, E> {
 impl<F, E> Refused<F, E> {
     /// 400 for the form's own fault, 403 for a Public URL that is not where the page was sent,
     /// and the gate's own status for its refusals, as behind the front: 403 for another origin,
-    /// 401 for the login, 503 for the keys.
+    /// 401 for the login, 503 for the keys. A save that passed every check and did not finish,
+    /// as when [`Serving::start`] returns its build's error, is 503, which is the app's to say.
     pub fn status(&self) -> StatusCode {
         match self {
             Refused::Unreadable | Refused::Field(_) | Refused::Invalid(_) => {

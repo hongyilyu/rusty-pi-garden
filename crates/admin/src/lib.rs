@@ -16,5 +16,5 @@ mod front;
 pub mod setup;
 mod site;
 
-pub use front::{Covered, Csp, Front, Gate, Grant, HEADERS, Refused, mount};
+pub use front::{Covered, Csp, Front, Gate, Grant, HEADERS, mount};
 pub use site::{MissingBundle, Site};
