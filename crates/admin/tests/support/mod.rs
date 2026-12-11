@@ -42,11 +42,15 @@ pub fn from_the_app(method: Method, path: &str) -> Request {
 
 /// reeve's probe of a release, by `method`: `/healthz` with a `Host` of localhost, and no login.
 pub fn probe(method: Method) -> Request {
-    let mut probe = request(method, "/healthz");
-    probe
-        .headers_mut()
+    from_localhost(method, "/healthz")
+}
+
+/// A request for `path` by `method`, with a `Host` of localhost, as reeve sends it.
+pub fn from_localhost(method: Method, path: &str) -> Request {
+    let mut sent = request(method, path);
+    sent.headers_mut()
         .insert(HOST, HeaderValue::from_static("localhost"));
-    probe
+    sent
 }
 
 /// `router`'s answer to `request`.

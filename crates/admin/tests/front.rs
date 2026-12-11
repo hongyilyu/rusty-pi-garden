@@ -11,8 +11,8 @@ use admin::{Covered, Csp, Front, Gate, mount};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, HOST, ORIGIN};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, ORIGIN};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{any, get};
 use leptos::nonce::Nonce;
 use support::{Admitted, NO_SCRIPT, Open, app, assert_gated, body_of, exchange, probe, request};
@@ -128,10 +128,7 @@ async fn an_uncovered_path_reaches_the_public_router_untouched() {
         assert_eq!(body_of(answer).await, "public", "{method}");
     }
     for path in ["/administrator", "/"] {
-        let mut sent = request(Method::POST, path);
-        sent.headers_mut()
-            .insert(HOST, HeaderValue::from_static("localhost"));
-        let answer = exchange(&app, sent).await;
+        let answer = exchange(&app, support::from_localhost(Method::POST, path)).await;
         assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{path}");
         assert!(!answer.headers().contains_key(CONTENT_SECURITY_POLICY));
         assert_eq!(body_of(answer).await, "public 404", "{path}");
