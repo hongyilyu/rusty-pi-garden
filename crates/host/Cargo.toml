@@ -14,7 +14,8 @@ default = ["serve", "clock"]
 # Without it the crate is the exit codes, the arguments, the version line, the journal writer,
 # and the panic hook, for a crate such as herald-core that serves nothing.
 serve = ["dep:axum", "dep:listenfd", "dep:sd-notify", "dep:socket2", "dep:tokio"]
-# Clock, on jiff, which an app with no clock, such as inkback, need not build.
+# Clock, on jiff. An app that serves but has no clock, such as inkback or testsvc, takes `serve`
+# alone with `default-features = false`, so it does not build jiff.
 clock = ["dep:jiff"]
 # For an app's own tests, from its [dev-dependencies]: the journal's capture, and a ListenAt made
 # from a path. cfg(test) in this crate never holds while an app's tests build. Cargo also turns it

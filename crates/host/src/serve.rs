@@ -76,6 +76,9 @@ type Served = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 /// only after the stop. So an app's arm for it is there for the shape of the select, and maps the
 /// error to [`crate::Exit::Failure`]. A server that stopped while the service still runs is never
 /// a clean exit, which `Restart=on-failure` would leave down.
+///
+/// It resolves at most once. Polled again after that, it stays pending, and [`Serving::stop`] on
+/// it returns `Ok(())` at once, since no server is left to stop.
 pub struct Serving {
     stop: oneshot::Sender<()>,
     /// `None` once it has resolved.
@@ -105,7 +108,8 @@ impl Serving {
     }
 
     /// Stops taking new connections, lets the requests in progress finish within `drain`, and
-    /// returns serve's own result when they finish in time, or `Ok` when the drain runs out.
+    /// returns serve's own result when they finish in time, or `Ok` when the drain runs out. On a
+    /// `Serving` that has already resolved, no server is left, so it returns `Ok(())` at once.
     pub async fn stop(self, drain: Drain) -> io::Result<()> {
         let _ = self.stop.send(());
         let Some(served) = self.served else {

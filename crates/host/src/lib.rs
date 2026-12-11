@@ -1,8 +1,8 @@
 //! The app's side of reeve's hosting contract (reeve `docs/design.md`, section 1): what makes a
 //! binary a service reeve can run.
 //!
-//! - [`Args`]: the arguments. No arguments serves, exactly `--version` prints the
-//!   [`Version`] line, and anything else is the [`Usage`] line and exit 64.
+//! - [`Args`]: the arguments of a binary with no subcommands. No arguments serves, exactly
+//!   `--version` prints the [`Version`] line, and anything else is the [`Usage`] line and exit 64.
 //! - [`Exit`]: the exit table, 0, 64, 65, 78 and 1, which reeve's unit reads.
 //! - [`Version`]: `<name> <version>[ (<sha>)]`, as reeve's deploy reads `--version`.
 //! - [`Journal`]: the line writer, with its `<N>` priority prefix, and [`quiet_panics`], which
