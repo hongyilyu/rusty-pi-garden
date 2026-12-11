@@ -1,6 +1,6 @@
 # host
 
-The app's side of reeve's hosting contract (reeve `docs/design.md`, section 1). cameo, notion-rss, inkback, herald, spotter and reeve's `testsvc` each keep a copy of this code today. This crate is one copy of it.
+The app's side of reeve's hosting contract (reeve `docs/design.md`, section 1). cameo, notion-rss, inkback, herald, spotter, reeve and reeve's `testsvc` each keep a copy of this code today. This crate is one copy of it.
 
 | Part | What it does |
 |---|---|
@@ -80,9 +80,9 @@ async fn serve(config: Config, socket: host::Socket) -> Result<(), StartError> {
 
 The app places `StartError::Serve` on `Exit::Failure`, so a server that stops on its own never exits 0, which `Restart=on-failure` would leave down. `tests/service/app.rs` is a whole service written this way, and `tests/service` runs it as systemd runs one.
 
-An app whose debug build passes a fallback keeps a unit test that maps every `Refusal` through its own error to its whole `<3>stopped: LISTEN_FDS: …` line and exit 78. A debug build of it binds its port where no socket is passed, so no test of its binary reaches the no-socket refusal. The scratch proofs in spotter, herald and cameo each needed one. reeve's app and testsvc pass no fallback, so a test of their binary can reach it.
+An app whose debug build always passes a fallback keeps a unit test that maps every `Refusal` through its own error to its whole `<3>stopped: LISTEN_FDS: …` line and exit 78. A debug build of it binds its port where no socket is passed, so no test of its binary reaches the no-socket refusal. The scratch proofs in spotter, herald and cameo each needed one. reeve's app and testsvc pass no fallback, and notion-rss passes none when `LEPTOS_SITE_ADDR` is unset, so a test of their binary can reach it.
 
-Each app's `clippy.toml` adds `{ path = "host::Journal::line", reason = "…" }` to `disallowed-methods`, with the reason its stdout and stderr entries give. clippy lints only the app's own code, and `Journal::line` writes to stdout and stderr inside this crate, so without the entry a line written outside the app's logs module passes. The path must be exact. One that does not resolve only warns, even under `-D warnings`, as herald's proof found.
+An app whose `clippy.toml` bans stdout and stderr outside its logs module, as cameo's, herald's, spotter's and reeve's do, adds `{ path = "host::Journal::line", reason = "…" }` to `disallowed-methods`, with the reason its stdout and stderr entries give. clippy lints only the app's own code, and `Journal::line` writes to stdout and stderr inside this crate, so without the entry a line written outside the app's logs module passes. The path must be exact. One that does not resolve only warns, even under `-D warnings`, as herald's proof found.
 
 The debug build's bind lives in this crate, out of reach of an app's clippy bans on binds and of its bind sweep, which read only the app's own source. That a release binds nothing rests on this crate's `cfg(debug_assertions)`, which its checks build both ways.
 
