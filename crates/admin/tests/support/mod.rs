@@ -114,7 +114,11 @@ impl Gate for Open {
 pub mod team {
     use access::{AdminGate, Auth, cloudflare};
     use axum::extract::Request;
-    use axum::http::HeaderValue;
+    use axum::http::header::ORIGIN;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    /// The header Access sends its login in.
+    const ASSERTION: &str = "cf-access-jwt-assertion";
 
     /// The admin application's audience tag in these tests.
     pub const ADMIN_AUD: &str = "admin-application";
@@ -129,10 +133,18 @@ pub mod team {
     /// `request` with `token` as its one `Cf-Access-Jwt-Assertion`.
     pub fn with_login(mut request: Request, token: &str) -> Request {
         let token = HeaderValue::from_str(token).unwrap();
+        request.headers_mut().insert(ASSERTION, token);
         request
-            .headers_mut()
-            .insert("cf-access-jwt-assertion", token);
-        request
+    }
+
+    /// The headers of a request sent from `origin`, with `token`, if any, as its one login.
+    pub fn headers(token: Option<&str>, origin: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_static(origin));
+        if let Some(token) = token {
+            headers.insert(ASSERTION, HeaderValue::from_str(token).unwrap());
+        }
+        headers
     }
 
     /// `team`'s login to `aud`, as the owner.

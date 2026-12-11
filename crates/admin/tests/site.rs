@@ -64,10 +64,16 @@ fn shell(site: &Site) -> impl IntoView + use<> {
     }
 }
 
-/// A site root of its own for `test`, under cargo's scratch folder for this crate's tests, with
-/// `pkg/` holding `files`.
+/// A folder for `test` under cargo's scratch folder for this crate's tests. A debug and a release
+/// run share that scratch folder, as do two runs at once, so each process takes a folder of its
+/// own.
+fn scratch(test: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()))
+}
+
+/// A site root of its own for `test`, in [`scratch`], with `pkg/` holding `files`.
 fn site_root(test: &str, files: &[(&str, &[u8])]) -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let root = scratch(test);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("pkg")).unwrap();
     for (name, bytes) in files {
@@ -227,7 +233,8 @@ async fn a_site_at_the_top_serves_its_bundle_under_pkg() {
     assert!(!page.contains("/admin/pkg/"), "{page}");
     // A site at the top has no `<root>/` to send to its root.
     let top = exchange(&app, request(Method::GET, "/")).await;
-    assert_ne!(top.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(top.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_of(top).await, "");
 }
 
 #[tokio::test]
@@ -270,7 +277,7 @@ fn a_missing_empty_or_odd_bundle_file_is_named_with_the_folder() {
         Err("app.js".to_owned())
     );
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-site-at-all");
+    let root = scratch("no-site-at-all");
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(site(&root).check().unwrap_err().file, "app.js");
 

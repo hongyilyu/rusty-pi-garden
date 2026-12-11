@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use access::Refusal;
 use access::cloudflare::{Check, KeysError, TokenError, VerifyError};
 use admin::setup::{
-    self, Field, GateField, MAX_FORM, Page, Refused, Serving, fields, gate_said, one, read_form,
-    sent_to,
+    self, Field, GateField, Page, Refused, Serving, fields, gate_said, one, read_form, sent_to,
 };
 use admin::{Covered, Csp};
 use axum::Router;
@@ -106,12 +105,12 @@ fn a_form_reads_only_the_fields_it_is_asked_for() {
 
 #[tokio::test]
 async fn a_form_over_4_kib_or_cut_short_is_not_read() {
-    let just = vec![b'a'; MAX_FORM];
+    let just = vec![b'a'; 4 * 1024];
     assert_eq!(
         read_form(Body::from(just.clone())).await.as_deref(),
         Some(&just[..])
     );
-    assert_eq!(read_form(Body::from(vec![b'a'; MAX_FORM + 1])).await, None);
+    assert_eq!(read_form(Body::from(vec![b'a'; 4 * 1024 + 1])).await, None);
     let cut = futures_util::stream::iter([Ok("a=b"), Err(std::io::Error::other("cut short"))]);
     assert_eq!(read_form(Body::from_stream(cut)).await, None);
 }
@@ -336,6 +335,11 @@ fn the_gates_refusal_is_said_with_the_field_it_is_about() {
             Some(GateField::TeamDomain),
         ),
         (
+            token(TokenError::Invalid(Check::Signature)),
+            "Your login is not from that team. Check the Access team domain.",
+            Some(GateField::TeamDomain),
+        ),
+        (
             token(TokenError::Invalid(Check::Audience)),
             "Your login is for another application. Check the Admin application audience.",
             Some(GateField::AdminAudience),
@@ -364,70 +368,69 @@ fn the_gates_refusal_is_said_with_the_field_it_is_about() {
     }
 }
 
-/// A real login from a fake team. Only a debug build of `access` fetches the fake team's keys.
+/// Real logins from a fake team, checked by a real admin gate. Only a debug build of `access`
+/// fetches the fake team's keys.
 #[cfg(debug_assertions)]
-#[tokio::test]
-async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
+mod verified {
     use admin::setup::admit_save;
-    use axum::http::header::ORIGIN;
-    use support::team::{ADMIN_AUD, admin_gate, login};
-    let team = access_fake::Team::start().await;
-    let gate = admin_gate(&team, Url::parse("https://h.test").unwrap().origin());
-    let owner = login(&team, ADMIN_AUD);
-    let sent = |origin: &'static str| {
-        let mut headers = HeaderMap::new();
-        headers.insert(ORIGIN, HeaderValue::from_static(origin));
-        headers.insert("cf-access-jwt-assertion", owner.parse().unwrap());
-        headers
-    };
-    assert!(
-        admit_save(&gate, &Method::POST, &sent("https://h.test"))
-            .await
-            .is_ok()
-    );
-    for (method, origin) in [
-        (Method::POST, "https://evil.example"),
-        // A gate admits a GET as a read, which a save never takes.
-        (Method::GET, "https://h.test"),
-    ] {
-        let refused = admit_save(&gate, &method, &sent(origin)).await.unwrap_err();
-        assert_eq!(refused, Refusal::CrossOrigin, "{method} {origin}");
-    }
-}
 
-/// What a setup page says for the refusals a real gate gives the form's values: a login for
-/// another application, a login another team signed, and none. The gate's own refusal, not one
-/// a test made up, picks the sentence and the field.
-#[cfg(debug_assertions)]
-#[tokio::test]
-async fn a_real_gates_refusal_is_said_for_the_field_it_is_about() {
-    use admin::setup::admit_save;
-    use axum::http::header::ORIGIN;
-    use support::team::{ADMIN_AUD, admin_gate, login};
-    let team = access_fake::Team::start().await;
-    let gate = admin_gate(&team, Url::parse("https://h.test").unwrap().origin());
-    let forged = team.forged(&team.login_claims(ADMIN_AUD, "owner@example.com"));
-    for (token, field) in [
-        (
-            Some(login(&team, "family-application")),
-            Some(GateField::AdminAudience),
-        ),
-        (Some(forged), Some(GateField::TeamDomain)),
-        (None, None),
-    ] {
-        let mut headers = HeaderMap::new();
-        headers.insert(ORIGIN, HeaderValue::from_static("https://h.test"));
-        if let Some(token) = &token {
-            headers.insert("cf-access-jwt-assertion", token.parse().unwrap());
+    use super::support::team::{ADMIN_AUD, admin_gate, headers, login};
+    use super::*;
+
+    /// The Public URL these saves are sent to.
+    const PUBLIC: &str = "https://h.test";
+
+    fn public() -> url::Origin {
+        Url::parse(PUBLIC).unwrap().origin()
+    }
+
+    #[tokio::test]
+    async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
+        let team = access_fake::Team::start().await;
+        let gate = admin_gate(&team, public());
+        let owner = login(&team, ADMIN_AUD);
+        let saved = admit_save(&gate, &Method::POST, &headers(Some(&owner), PUBLIC)).await;
+        assert!(saved.is_ok());
+        for (method, origin) in [
+            (Method::POST, "https://evil.example"),
+            // A gate admits a GET as a read, which a save never takes.
+            (Method::GET, PUBLIC),
+        ] {
+            let sent = headers(Some(&owner), origin);
+            let refused = admit_save(&gate, &method, &sent).await.unwrap_err();
+            assert_eq!(refused, Refusal::CrossOrigin, "{method} {origin}");
         }
-        let refused = admit_save(&gate, &Method::POST, &headers)
-            .await
-            .unwrap_err();
-        let (said, named) = gate_said(refused, "herald");
-        assert_eq!(named, field, "{refused:?}: {said}");
-        assert_eq!(
-            Refused::<Column, &str>::Gate(refused).status(),
-            refused.status()
-        );
+    }
+
+    /// The refusals a real gate gives a save whose login does not fit the form's values: a login
+    /// for another application, one signed by a key that is not the team's, and none. Each is
+    /// 401, and names the field it is about.
+    #[tokio::test]
+    async fn a_real_gates_refusal_is_said_for_the_field_it_is_about() {
+        let team = access_fake::Team::start().await;
+        let gate = admin_gate(&team, public());
+        let other_app = login(&team, "family-application");
+        let forged = team.forged(&team.login_claims(ADMIN_AUD, "owner@example.com"));
+        let token = |error| Refusal::Cloudflare(VerifyError::Token(error));
+        for (sent, refusal, field) in [
+            (
+                Some(other_app.as_str()),
+                token(TokenError::Invalid(Check::Audience)),
+                Some(GateField::AdminAudience),
+            ),
+            (
+                Some(forged.as_str()),
+                token(TokenError::Invalid(Check::Signature)),
+                Some(GateField::TeamDomain),
+            ),
+            (None, Refusal::Cloudflare(VerifyError::NoToken), None),
+        ] {
+            let refused = admit_save(&gate, &Method::POST, &headers(sent, PUBLIC))
+                .await
+                .unwrap_err();
+            assert_eq!(refused, refusal);
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{refused:?}");
+            assert_eq!(gate_said(refused, "herald").1, field, "{refused:?}");
+        }
     }
 }
