@@ -1,0 +1,366 @@
+//! The setup skeleton: how a form is read, where a request was sent, and the router that serves
+//! the page before a save and the saved router after it.
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use admin::setup::{
+    self, Field, GateField, MAX_FORM, Page, Refused, Serving, admit_save, fields, gate_said, one,
+    read_form, sent_to,
+};
+use admin::{Covered, Csp};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::header::{CONTENT_SECURITY_POLICY, HOST, ORIGIN};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use leptos::nonce::Nonce;
+use support::{assert_gated, body_of, exchange, request};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    PublicBaseUrl,
+    AccessTeamDomain,
+    AdminAud,
+    Secret,
+}
+
+impl Field for Column {
+    const ALL: &'static [Column] = &[
+        Column::PublicBaseUrl,
+        Column::AccessTeamDomain,
+        Column::AdminAud,
+        Column::Secret,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Column::PublicBaseUrl => "public_base_url",
+            Column::AccessTeamDomain => "access_team_domain",
+            Column::AdminAud => "admin_aud",
+            Column::Secret => "secret",
+        }
+    }
+}
+
+const SETUP: [Column; 3] = [
+    Column::PublicBaseUrl,
+    Column::AccessTeamDomain,
+    Column::AdminAud,
+];
+
+#[test]
+fn each_field_is_read_once_trimmed_and_a_missing_or_doubled_one_is_named() {
+    let (typed, wrong) = fields(
+        b"public_base_url=+https%3A%2F%2Fh.test+&access_team_domain=t.test&admin_aud=a&x=y",
+        &SETUP,
+    );
+    assert_eq!(wrong, None);
+    assert_eq!(typed.get(Column::PublicBaseUrl), "https://h.test");
+    assert_eq!(typed.get(Column::AccessTeamDomain), "t.test");
+    assert_eq!(typed.get(Column::AdminAud), "a");
+
+    let (_, wrong) = fields(b"public_base_url=a&access_team_domain=b", &SETUP);
+    assert_eq!(wrong, Some(Column::AdminAud));
+
+    let (typed, wrong) = fields(
+        b"public_base_url=a&public_base_url=z&access_team_domain=b&admin_aud=c",
+        &SETUP,
+    );
+    assert_eq!(wrong, Some(Column::PublicBaseUrl));
+    assert_eq!(typed.get(Column::PublicBaseUrl), "a");
+}
+
+#[test]
+fn a_form_reads_only_the_fields_it_is_asked_for() {
+    let (typed, wrong) = fields(
+        b"secret=s&public_base_url=u&secret=t",
+        &[Column::PublicBaseUrl],
+    );
+    assert_eq!(wrong, None);
+    assert_eq!(typed.get(Column::PublicBaseUrl), "u");
+    assert_eq!(typed.get(Column::Secret), "");
+}
+
+#[tokio::test]
+async fn a_form_over_4_kib_is_not_read() {
+    let just = vec![b'a'; MAX_FORM];
+    assert_eq!(
+        read_form(Body::from(just.clone())).await.as_deref(),
+        Some(&just[..])
+    );
+    assert_eq!(read_form(Body::from(vec![b'a'; MAX_FORM + 1])).await, None);
+}
+
+fn hosts(sent: &[&str]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for host in sent {
+        headers.append(HOST, HeaderValue::from_str(host).unwrap());
+    }
+    headers
+}
+
+#[test]
+fn the_origin_sent_to_is_the_one_bare_host() {
+    let origin = |url: &str| Some(Url::parse(url).unwrap().origin());
+    assert_eq!(sent_to(&hosts(&["h.test"])), origin("https://h.test"));
+    assert_eq!(sent_to(&hosts(&["H.Test:443"])), origin("https://h.test"));
+    assert_eq!(
+        sent_to(&hosts(&["h.test:8443"])),
+        origin("https://h.test:8443")
+    );
+    for sent in [
+        &[][..],
+        &["h.test", "h.test"],
+        &["h.test/admin"],
+        &["user@h.test"],
+        &["h.test?x"],
+        &["h.test#x"],
+        &[""],
+    ] {
+        assert_eq!(sent_to(&hosts(sent)), None, "{sent:?}");
+    }
+    assert_eq!(one(&hosts(&["a", "b"]), &HOST), None);
+}
+
+/// A page that says what it saw, and builds the serving router on a POST, counting builds.
+/// A body of `fail` makes the build fail.
+struct Counting {
+    builds: Arc<AtomicUsize>,
+}
+
+impl Page for Counting {
+    async fn answer(&self, request: Request, serving: &Serving) -> Response {
+        if request.method() != Method::POST {
+            return "the form".into_response();
+        }
+        let body = read_form(request.into_body()).await.unwrap();
+        let builds = Arc::clone(&self.builds);
+        let built = serving
+            .start(|| async move {
+                builds.fetch_add(1, Ordering::SeqCst);
+                if &body[..] == b"fail" {
+                    return Err("the build failed");
+                }
+                // Pending once, so the other save of a `join!` runs while this one builds.
+                tokio::task::yield_now().await;
+                Ok(Router::new().fallback(|| async { "serving" }))
+            })
+            .await;
+        match built {
+            Ok(()) => StatusCode::SEE_OTHER.into_response(),
+            Err(said) => (StatusCode::SERVICE_UNAVAILABLE, said).into_response(),
+        }
+    }
+}
+
+fn waiting() -> Router {
+    Router::new()
+        .route("/healthz", any(|| async { "ok" }))
+        .fallback(|| async { StatusCode::NOT_FOUND })
+}
+
+/// reeve's probe: `GET /healthz` with a Host of localhost, and no login.
+fn probe() -> Request {
+    let mut probe = request(Method::GET, "/healthz");
+    probe
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_static("localhost"));
+    probe
+}
+
+fn post(body: &'static str) -> Request {
+    Request::builder()
+        .method(Method::POST)
+        .uri("/admin/setup")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn before_a_save_the_page_answers_covered_paths_and_the_waiting_router_the_rest() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let app = setup::router(
+        waiting(),
+        Covered::ADMIN,
+        Csp::NO_SCRIPT,
+        Counting {
+            builds: Arc::clone(&builds),
+        },
+    );
+    let page = exchange(&app, request(Method::GET, "/admin/setup")).await;
+    assert_gated(&page, &Csp::NO_SCRIPT.header(&Nonce::new()));
+    assert_eq!(body_of(page).await, "the form");
+
+    let health = exchange(&app, probe()).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(!health.headers().contains_key(CONTENT_SECURITY_POLICY));
+    let miss = exchange(&app, request(Method::GET, "/feeds")).await;
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_save_builds_the_serving_router_once_and_every_request_goes_to_it() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let app = setup::router(
+        waiting(),
+        Covered::ADMIN,
+        Csp::NO_SCRIPT,
+        Counting {
+            builds: Arc::clone(&builds),
+        },
+    );
+    let (first, second) = tokio::join!(exchange(&app, post("ok")), exchange(&app, post("ok")));
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    let health = exchange(&app, probe()).await;
+    assert_eq!(body_of(health).await, "serving");
+    for path in ["/admin/setup", "/admin", "/healthz", "/feeds"] {
+        let answer = exchange(&app, request(Method::GET, path)).await;
+        assert!(
+            !answer.headers().contains_key(CONTENT_SECURITY_POLICY),
+            "{path} was dressed by the setup router"
+        );
+        assert_eq!(body_of(answer).await, "serving", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_leaves_the_page_and_a_save_again_builds() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let app = setup::router(
+        waiting(),
+        Covered::ADMIN,
+        Csp::NO_SCRIPT,
+        Counting {
+            builds: Arc::clone(&builds),
+        },
+    );
+    let failed = exchange(&app, post("fail")).await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_of(failed).await, "the build failed");
+    let page = exchange(&app, request(Method::GET, "/admin/setup")).await;
+    assert_eq!(body_of(page).await, "the form");
+    let saved = exchange(&app, post("ok")).await;
+    assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_refusal_is_the_forms_fault_a_wrong_address_or_the_gates_own_status() {
+    use access::Refusal;
+    use access::cloudflare::{KeysError, VerifyError};
+    type Said = Refused<Column, &'static str>;
+    for (refused, status) in [
+        (Said::Unreadable, StatusCode::BAD_REQUEST),
+        (Said::Field(Column::AdminAud), StatusCode::BAD_REQUEST),
+        (Said::Invalid("must be an origin"), StatusCode::BAD_REQUEST),
+        (Said::Elsewhere, StatusCode::FORBIDDEN),
+        (Said::Gate(Refusal::CrossOrigin), StatusCode::FORBIDDEN),
+        (
+            Said::Gate(Refusal::Cloudflare(VerifyError::NoToken)),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Said::Gate(Refusal::Cloudflare(VerifyError::Keys(
+                KeysError::Unavailable,
+            ))),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        assert_eq!(refused.status(), status, "{refused:?}");
+    }
+}
+
+#[test]
+fn the_gates_refusal_is_said_with_the_field_it_is_about() {
+    use access::Refusal;
+    use access::cloudflare::{Check, KeysError, TokenError, VerifyError};
+    let token = |error| Refusal::Cloudflare(VerifyError::Token(error));
+    for (refusal, said, field) in [
+        (
+            Refusal::CrossOrigin,
+            "Your browser did not send the form from the Public URL. Open this page at the \
+             Public URL, load it again, then save.",
+            None,
+        ),
+        (
+            Refusal::Cloudflare(VerifyError::NoToken),
+            "Access sent no login with the form, so the admin application does not cover \
+             /admin/setup. Add the paths admin and admin/* to it, then load the page again.",
+            None,
+        ),
+        (
+            token(TokenError::UnknownKey),
+            "Your login is not from that team. Check the Access team domain.",
+            Some(GateField::TeamDomain),
+        ),
+        (
+            token(TokenError::Invalid(Check::Issuer)),
+            "Your login is not from that team. Check the Access team domain.",
+            Some(GateField::TeamDomain),
+        ),
+        (
+            token(TokenError::Invalid(Check::Audience)),
+            "Your login is for another application. Check the Admin application audience.",
+            Some(GateField::AdminAudience),
+        ),
+        (
+            token(TokenError::Invalid(Check::Expired)),
+            "Your login has expired. Load the page again to sign in again, then save.",
+            None,
+        ),
+        (
+            token(TokenError::Malformed),
+            "Your login did not verify. Load the page again, then save.",
+            None,
+        ),
+        (
+            Refusal::Cloudflare(VerifyError::Keys(KeysError::Unavailable)),
+            "herald could not fetch that team's keys. Check the Access team domain.",
+            Some(GateField::TeamDomain),
+        ),
+    ] {
+        assert_eq!(
+            gate_said(refusal, "herald"),
+            (said.to_owned(), field),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
+    use access::{AdminGate, Auth, Refusal};
+    let gate = AdminGate::new(Auth::Skip, Url::parse("https://h.test").unwrap().origin());
+    let from = |origin: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_static(origin));
+        headers
+    };
+    assert!(
+        admit_save(&gate, &Method::POST, &from("https://h.test"))
+            .await
+            .is_ok()
+    );
+    // A gate admits a GET as a read, which a save never takes.
+    assert_eq!(
+        admit_save(&gate, &Method::GET, &from("https://h.test"))
+            .await
+            .unwrap_err(),
+        Refusal::CrossOrigin
+    );
+    assert_eq!(
+        admit_save(&gate, &Method::POST, &from("https://evil.example"))
+            .await
+            .unwrap_err(),
+        Refusal::CrossOrigin
+    );
+}

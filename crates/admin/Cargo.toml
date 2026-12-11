@@ -1,0 +1,41 @@
+[package]
+name = "admin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The axum and Leptos glue around an app's gate: the front that runs the gate before routing, the Leptos site behind it, and the first-run setup page."
+
+[dependencies]
+# The gates a front runs, and the refusals the setup page says in words.
+access = { path = "../access" }
+axum = { version = "0.8.9", default-features = false }
+# `Limited`, for the 4 KiB form read, and `collect`, to read a streamed page whole.
+http-body-util = "0.1.5"
+# 0.8.23, not leptos_axum's 0.8.20: from 0.8.23 a Suspense or Transition that waits on several
+# reads no longer loses the wakeup that ends a server render on a multi-thread runtime (leptos
+# issues 4673 and 4851), which left about 1 in 10 of herald's Status pages unanswered. One lock
+# serves an app's server and its bundle, so this floor moves both.
+leptos = "0.8.23"
+leptos_axum = "0.8.10"
+thiserror = "2.0.21"
+# `OnceCell`, which holds the serving router a setup save builds.
+tokio = { version = "1.53.1", features = ["sync"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# `fs` serves the bundle, and `set-header` marks it `no-store`.
+tower-http = { version = "0.6.11", default-features = false, features = ["fs", "set-header"] }
+# The form's urlencoded body, and the origin of the request's `Host`.
+url = "2.5.8"
+
+[dev-dependencies]
+# A streamed body, as Leptos streams a page.
+futures-util = { version = "0.3.34", default-features = false }
+# The pages of the site the tests render, server side.
+leptos_router = { version = "0.8.15", features = ["ssr"] }
+# `macros` and `rt-multi-thread` for `#[tokio::test]`.
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
