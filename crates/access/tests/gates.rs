@@ -179,10 +179,7 @@ mod verified {
     use http::{HeaderValue, Method, StatusCode};
     use serde_json::{Value, json};
 
-    use crate::support::{APP, FAMILY, app, request, verifier};
-
-    /// The admin application, which an `AdminGate` admits logins to.
-    const ADMIN: &str = "test-admin-application-aud";
+    use crate::support::{ADMIN, APP, CLIENT, FAMILY, app, request, verifier};
 
     /// `claims` with `email` set to `email`, or with no `email` key for `None`.
     fn with_email(mut claims: Value, email: Option<&Value>) -> Value {
@@ -317,7 +314,7 @@ mod verified {
     async fn a_service_token_is_never_a_person_even_one_with_an_email() {
         let team = Team::start().await;
         let gate = family(&team);
-        let service = team.service_token_claims(FAMILY, "e367826f93b8d71185e03fe518aff3b4.access");
+        let service = team.service_token_claims(FAMILY, CLIENT);
         for email in [None, Some(json!("someone@example.com"))] {
             let token = team.token(&with_email(service.clone(), email.as_ref()));
             let refused = gate

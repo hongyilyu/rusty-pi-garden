@@ -14,10 +14,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 /// Where an Access team publishes its signing keys.
 const CERTS: &str = "/cdn-cgi/access/certs";
+
+/// http's default port, which a URL leaves out.
+const HTTP_PORT: u16 = 80;
 
 /// The key a team publishes, and signs [`Team::token`] with. Made on first use, so each run has
 /// a new one, and a new `kid`.
@@ -64,19 +67,19 @@ fn thumbprint(n: &str, e: &str) -> String {
 /// serves until it is dropped.
 pub struct Team {
     server: MockServer,
-    keys: Arc<Keys>,
+    endpoint: Arc<Endpoint>,
 }
 
 /// The keys endpoint: what it answers now, and the fetches it has had.
-struct Keys {
+struct Endpoint {
     answer: RwLock<ResponseTemplate>,
     fetches: AtomicUsize,
     fetched: fn(usize),
 }
 
-impl Respond for Keys {
+impl Endpoint {
     /// Counts the fetch, calls `fetched` with the count, and answers what the team serves now.
-    fn respond(&self, _: &Request) -> ResponseTemplate {
+    fn fetch(&self) -> ResponseTemplate {
         let count = self.fetches.fetch_add(1, Ordering::SeqCst) + 1;
         (self.fetched)(count);
         let answer = self.answer.read().unwrap_or_else(PoisonError::into_inner);
@@ -95,29 +98,39 @@ impl Team {
 
     /// A team on `127.0.0.1:<port>`, or a port the OS picks for 0, and on no other address,
     /// publishing [`TEAM_KEY`], for a dev run. It calls `fetched` on each request for the keys, a
-    /// failed answer's included, with the count of them so far. Fails if the port is taken. The
-    /// caller reads its own arguments and prints its own lines.
+    /// failed answer's included, with the count of them so far. Fails if it cannot bind, as when
+    /// the port is taken. Refuses port 80 with `InvalidInput`, before it binds: a URL leaves out
+    /// http's default port, so a verifier of `http://127.0.0.1:80` expects the issuer
+    /// `http://127.0.0.1`, and would refuse every token the team signs. The caller reads its own
+    /// arguments and prints its own lines.
     pub async fn bind(port: u16, fetched: fn(usize)) -> std::io::Result<Team> {
+        if port == HTTP_PORT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a fake team cannot serve on port 80: a URL leaves out http's default port, so a \
+                 verifier would refuse the issuer its tokens name",
+            ));
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        // The team counts its own fetches, so the server keeps no request, however long it runs.
+        // The team counts its own fetches, so the server records no request. The one mock still
+        // keeps each request it answers, one small GET per fetch.
         let server = MockServer::builder()
             .listener(listener)
             .disable_request_recording()
             .start()
             .await;
-        let keys = Arc::new(Keys {
+        let endpoint = Arc::new(Endpoint {
             answer: RwLock::new(published(&[&TEAM_KEY])),
             fetches: AtomicUsize::new(0),
             fetched,
         });
-        // wiremock takes its responder by value, so the one mock holds the team's `Keys` too.
-        let endpoint = Arc::clone(&keys);
+        let mounted = Arc::clone(&endpoint);
         Mock::given(method("GET"))
             .and(path(CERTS))
-            .respond_with(move |request: &Request| endpoint.respond(request))
+            .respond_with(move |_: &Request| mounted.fetch())
             .mount(&server)
             .await;
-        Ok(Team { server, keys })
+        Ok(Team { server, endpoint })
     }
 
     /// `http://127.0.0.1:<port>`: the issuer the team's tokens name, and the value of the app's
@@ -140,7 +153,7 @@ impl Team {
 
     fn answer(&self, answer: ResponseTemplate) {
         *self
-            .keys
+            .endpoint
             .answer
             .write()
             .unwrap_or_else(PoisonError::into_inner) = answer;
@@ -149,7 +162,7 @@ impl Team {
     /// The fetches of the keys since the team started, whatever each was answered: the count
     /// `fetched` was last called with.
     pub fn fetches(&self) -> usize {
-        self.keys.fetches.load(Ordering::SeqCst)
+        self.endpoint.fetches.load(Ordering::SeqCst)
     }
 
     /// The claims Access puts in a person's login to the application whose audience is `aud`,

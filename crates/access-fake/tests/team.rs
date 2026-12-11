@@ -99,6 +99,13 @@ async fn a_team_binds_the_port_it_is_given_on_127_0_0_1_alone_and_fails_on_one_t
     assert_eq!(get(&team.issuer(), "/cdn-cgi/access/certs").0, 200);
 }
 
+/// Before it binds, so the answer is the same with or without the right to bind port 80.
+#[tokio::test]
+async fn a_team_refuses_port_80_whose_issuer_a_verifier_would_not_expect() {
+    let refused = Team::bind(80, |_| {}).await.err().map(|e| e.kind());
+    assert_eq!(refused, Some(ErrorKind::InvalidInput));
+}
+
 /// The members of `claims`, sorted.
 fn members(claims: &Value) -> Vec<&str> {
     let mut members: Vec<&str> = claims

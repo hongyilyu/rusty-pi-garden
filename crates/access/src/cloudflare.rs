@@ -18,11 +18,8 @@
 //! team's origin, names the application's audience, and is inside its `nbf` to `exp` window,
 //! with 10 seconds of leeway.
 //!
-//! [`dev_team`] reads a debug build's `*_DEV_TEAM`: exactly `http://127.0.0.1:<port>`, with at
-//! most one trailing `/`, never a name to resolve. It does not trim, and refuses a blank value.
-//! Its refusal text is fixed, and completes the app's own sentence. The app decides the
-//! variable's name, what blank means, and what a release build does with it. Only a build of
-//! this crate with debug assertions fetches from the URL it answers.
+//! [`dev_team`] reads a debug build's `*_DEV_TEAM`, a fake team on this machine, by one rule
+//! for every app.
 
 mod keys;
 
@@ -98,7 +95,9 @@ const DEV_TEAM: &str = "must be http://127.0.0.1:<port>, a fake Access team on t
 /// Reads a debug build's `*_DEV_TEAM`, a fake Access team on this machine: exactly
 /// `http://127.0.0.1:<port>`, with at most one trailing `/`, never a name to resolve. The port is
 /// ASCII digits only, from 1 to 65535, leading zeros allowed. The answer is
-/// `http://127.0.0.1:<port>/`, for [`Team::new`].
+/// `http://127.0.0.1:<port>/`, for [`Team::new`]. Port 80 is the one exception: it is http's
+/// default, which a URL leaves out, so the answer is `http://127.0.0.1/`, and the issuer a token
+/// must name is `http://127.0.0.1`.
 ///
 /// It does not trim, and refuses a blank value. Every refusal is the same fixed text, which
 /// completes the app's own `<NAME>: ` sentence and quotes nothing of `raw`. Unlike the crate's
@@ -113,6 +112,8 @@ pub fn dev_team(raw: &str) -> Result<Url, &'static str> {
         return Err(DEV_TEAM);
     }
     let port: NonZeroU16 = digits.parse().map_err(|_| DEV_TEAM)?;
+    // Cannot fail, for this address and a port of digits. Refused rather than unwrapped, so the
+    // rule adds no panic.
     Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|_| DEV_TEAM)
 }
 
@@ -324,6 +325,9 @@ mod tests {
             ("http://127.0.0.1:04100", "http://127.0.0.1:4100/"),
             ("http://127.0.0.1:1", "http://127.0.0.1:1/"),
             ("http://127.0.0.1:65535/", "http://127.0.0.1:65535/"),
+            // `url` leaves out http's default port, so the issuer is `http://127.0.0.1`.
+            ("http://127.0.0.1:80", "http://127.0.0.1/"),
+            ("http://127.0.0.1:080/", "http://127.0.0.1/"),
         ] {
             assert_eq!(
                 dev_team(raw).map(String::from),

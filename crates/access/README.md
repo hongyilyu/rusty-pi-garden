@@ -58,9 +58,7 @@ match family.admit(request.method(), request.headers()).await {
 
 `cloudflare::dev_team` reads a debug build's `*_DEV_TEAM`: exactly `http://127.0.0.1:<port>`, with at most one trailing `/`, never a name to resolve. It does not trim, and refuses a blank value. Its refusal text is fixed, and completes the app's own sentence. The app decides the variable's name, what blank means, and what a release build does with it. Only a build of `access` with debug assertions fetches from the URL it answers.
 
-The crate writes no log line. Every error is `Copy` and names only the check that failed. None quotes the token, its `kid`, an email, or text from the keys endpoint.
-
-An error's contract is its variant and what its text never holds: no byte of a token, a `kid`, an email, or text from the keys endpoint's answer. The wording of a text may change with any commit. An app that needs fixed text restates it under its own match, as herald does. The one fixed text is `dev_team`'s refusal.
+The crate writes no log line. Every error is `Copy` and names only the check that failed. None quotes the token, its `kid`, an email, or text from the keys endpoint. That, and the variant, is an error's whole contract. The wording of its text may change with any commit: an app pins a commit, so a new wording reaches it only in a diff it chose, and a test that pinned the texts would promise what no app relies on. An app that needs fixed text restates it under its own match, as herald does. The one fixed text is `dev_team`'s refusal.
 
 ## Depend on it
 

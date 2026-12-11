@@ -1,11 +1,11 @@
 //! Every check a token can fail, against the fake Access team of `access_fake`, through a login
 //! verifier in an `AdminGate` and through a service-token verifier: the header, the key, the
 //! signature, the issuer, the audience, each required claim, and the time window with its
-//! leeway. `tests/gates.rs` covers the same checks through a `PersonGate`. A check made before
-//! the keys runs in every build and costs no fetch. One that needs the keys needs a fetch over
-//! plain http, which only a debug build of the access crate makes.
+//! leeway. `tests/gates.rs` checks the time window, the issuer, the audience, the signature and
+//! a service token's missing `nbf` through a `PersonGate`. A check made before the keys runs in
+//! every build and costs no fetch. One that needs the keys needs a fetch over plain http, which
+//! only a debug build of the access crate makes.
 
-#[allow(dead_code, reason = "the gate tests use the rest of the support")]
 mod support;
 
 use access::cloudflare::{Check, TokenError, VerifyError};
@@ -14,16 +14,10 @@ use access_fake::{TEAM_KEY, Team, b64, sign};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use support::{app, request, verifier};
-
-/// The admin application, whose logins an `AdminGate` admits.
-const ADMIN: &str = "test-admin-application-aud";
+use support::{ADMIN, CLIENT, app, request, verifier};
 
 /// The application whose service tokens a gate of the app's own admits.
 const UPLOAD: &str = "test-upload-application-aud";
-
-/// A client ID in Cloudflare's shape.
-const CLIENT: &str = "e367826f93b8d71185e03fe518aff3b4.access";
 
 /// The email in every login here. The admin gate reads none.
 const EMAIL: &str = "someone@example.com";
@@ -109,26 +103,11 @@ mod verified {
     use http::StatusCode;
     use serde_json::{Value, json};
 
-    use super::{ADMIN, CLIENT, EMAIL, UPLOAD, admin, admit, refused_for};
-    use crate::support::{app, request, verifier};
+    use super::{EMAIL, UPLOAD, admin, admit, refused_for};
+    use crate::support::{ADMIN, CLIENT, app, changed, request, verifier};
 
     fn invalid(check: Check) -> Refusal {
         refused_for(TokenError::Invalid(check))
-    }
-
-    /// `claims` with `claim` set to `at`.
-    fn with(mut claims: Value, claim: &str, at: u64) -> Value {
-        claims[claim] = json!(at);
-        claims
-    }
-
-    /// `claims` with `member` set to `value`, or with no `member` for `None`.
-    fn changed(mut claims: Value, member: &str, value: Option<Value>) -> Value {
-        match value {
-            Some(value) => claims[member] = value,
-            None => drop(claims.as_object_mut().unwrap().remove(member)),
-        }
-        claims
     }
 
     /// The claims that break one check each, by name, with the check that refuses them.
@@ -142,6 +121,7 @@ mod verified {
             ("no aud", "aud", None, Check::MissingClaim),
             ("no exp", "exp", None, Check::MissingClaim),
         ];
+        // A service token has no `nbf`, and needs none.
         if claims.get("nbf").is_some() {
             broken.push(("no nbf", "nbf", None, Check::MissingClaim));
         }
@@ -242,28 +222,32 @@ mod verified {
         let login = || team.login_claims(ADMIN, EMAIL);
         let now = now();
         // Inside the ten seconds of leeway, and past them, by more than a tick of the clock.
-        for (what, claims) in [
-            ("expired eight seconds ago", with(login(), "exp", now - 8)),
-            ("valid from eight seconds on", with(login(), "nbf", now + 8)),
+        for (what, member, at) in [
+            ("expired eight seconds ago", "exp", now - 8),
+            ("valid from eight seconds on", "nbf", now + 8),
         ] {
+            let claims = changed(login(), member, Some(json!(at)));
             let admitted = admit(&gate, &team.token(&claims)).await;
             assert!(
                 matches!(admitted, Ok(Admission::Read)),
                 "{what}: {admitted:?}"
             );
         }
-        for (what, claims, check) in [
+        for (what, member, at, check) in [
             (
                 "expired twelve seconds ago",
-                with(login(), "exp", now - 12),
+                "exp",
+                now - 12,
                 Check::Expired,
             ),
             (
                 "valid from twelve seconds on",
-                with(login(), "nbf", now + 12),
+                "nbf",
+                now + 12,
                 Check::Immature,
             ),
         ] {
+            let claims = changed(login(), member, Some(json!(at)));
             let refused = admit(&gate, &team.token(&claims)).await.unwrap_err();
             assert_eq!(refused, invalid(check), "{what}");
             assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{what}");
@@ -289,7 +273,7 @@ mod verified {
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 
         // A service token's `nbf` is checked when it has one.
-        let early = team.token(&with(claims, "nbf", now() + 12));
+        let early = team.token(&changed(claims, "nbf", Some(json!(now() + 12))));
         let refused = verifier
             .service_token(UPLOAD)
             .verify::<Value>(&request(&early, None))
