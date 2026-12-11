@@ -1,0 +1,32 @@
+[package]
+name = "pgtest"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "A real PostgreSQL 17 for an app's tests: one server per test binary over a Unix socket with peer auth, a fresh database and role per test, and a server of its own for a test that stops or pauses it. A dev-dependency only."
+
+[dependencies]
+# The socket URL's writer, the connect options and `open`, so the harness writes the form the app
+# reads and migrates as the app does.
+pg = { path = "../pg" }
+# 0.22 extracts the archive's hard links, so 17.7.0's tree is whole. No `tokio` feature, which
+# would put tokio's `full` into every app's test build. aws-lc-rs, not ring: postgresql_archive
+# installs ring as the process's rustls provider only on a download, so with ring the provider an
+# app's own reqwest uses would depend on whether the archive was already cached. This turns on
+# sqlx's tls-rustls-aws-lc-rs in test builds, harmless since every connection pg makes pins
+# ssl_mode(Disable).
+postgresql_embedded = { version = "0.22.0", default-features = false, features = ["theseus", "tls-rustls-aws-lc-rs"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
+# `sync` for the shared server's lock, `time` for until_waiting's poll and the install lock's.
+tokio = { version = "1.53.1", features = ["sync", "time"] }
+
+[dev-dependencies]
+# `macros` for `#[tokio::test]`, `rt-multi-thread` for the tests that run a query beside a pause
+# or a held lock.
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

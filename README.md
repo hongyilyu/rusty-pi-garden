@@ -7,6 +7,8 @@ The crates our Rust apps on the Pi share. A pattern two apps repeat grows here a
 | Crate | What it does | Used by |
 |---|---|---|
 | [`access`](crates/access) | Checks Cloudflare Access's JWT again in the app behind it, and gates the app's pages on it. | cameo, notion-rss |
+| [`pg`](crates/pg) | Opens the app's PostgreSQL pool, applies its migrations in one bounded transaction, and names each failure by the class its exit code follows. | none yet |
+| [`pgtest`](crates/pgtest) | Gives each test a real PostgreSQL 17 database over a Unix socket with peer auth, for an app's dev-dependencies only. | none yet |
 
 ## Depend on a crate
 

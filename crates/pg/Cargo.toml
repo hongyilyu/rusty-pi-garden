@@ -1,0 +1,28 @@
+[package]
+name = "pg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Opens an app's PostgreSQL pool, applies its migrations in one bounded transaction, and names every failure by a class each app maps to its exit code."
+
+[dependencies]
+# No TLS feature: every connection this crate makes pins ssl_mode(Disable), and a TLS feature here
+# would reach every app's release build. No `macros`: each app keeps its own `sqlx::migrate!()`,
+# which reads the calling crate's migrations folder.
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
+# The fixed texts of StoreError and OpenError.
+thiserror = "2.0.21"
+
+[dev-dependencies]
+# The real-server tests, all under tests/: an integration test links the same pg that pgtest
+# links, where a unit test in src/ would link a second copy.
+pgtest = { path = "../pgtest" }
+# `macros` for `#[tokio::test]`, `rt-multi-thread` for the tests that run an open beside a lock,
+# `time` for their waits.
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
