@@ -12,12 +12,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use socket2::{Domain, SockAddr, Type};
+
 /// How long a check waits on the service before it fails.
 pub const DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long [`Running::stays_running`] watches the service: a stop that should wait but ends on
-/// its own, such as a drain cut short or one a second signal ends, ends well inside it.
+/// How long [`Running::stays_running`] watches the service. A check that holds a stop this long
+/// pins that the stop waits at least this long: one that ends within it, such as a drain cut
+/// short or one a second signal ends, fails, and one that ends later passes.
 const HOLD: Duration = Duration::from_secs(1);
+
+/// How long the `/stall` client waits for its answer: longer than the longest chain of waits a
+/// check makes while it holds the request, about 41 s (a [`DEADLINE`] each for STALLING=1,
+/// STOPPING=1, the refused connect, and the exit, and a [`HOLD`]). So the check's own deadline
+/// always fires first, and the client never ends the request itself.
+const STALL_READ: Duration = Duration::from_secs(60);
 
 /// How often a check looks again while it waits.
 const POLL: Duration = Duration::from_millis(10);
@@ -42,6 +51,8 @@ pub enum Passed {
     Once(OwnedFd),
     /// The same socket at fd 3 and fd 4.
     Twice(OwnedFd),
+    /// The socket at fd 3, with `LISTEN_PID` naming pid 1, another process.
+    OtherPid(OwnedFd),
 }
 
 /// This binary as the service, given `passed`, `env` besides, and `args` after the program name,
@@ -64,6 +75,10 @@ pub fn service_command(
         ),
         Passed::Twice(socket) => (
             r#"exec 3<&0 4<&0 0</dev/null; LISTEN_PID=$$ LISTEN_FDS=2 exec "$0" "$@""#,
+            Stdio::from(socket),
+        ),
+        Passed::OtherPid(socket) => (
+            r#"exec 3<&0 0</dev/null; LISTEN_PID=1 LISTEN_FDS=1 exec "$0" "$@""#,
             Stdio::from(socket),
         ),
     };
@@ -302,11 +317,11 @@ impl Service {
         self.wait_for("STOPPING=1\n", "the service never announced its stop");
         let waited = Instant::now();
         loop {
-            match UnixStream::connect(&self.socket) {
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return,
-                Ok(_) if waited.elapsed() < DEADLINE => thread::sleep(POLL),
-                Ok(_) => self.running.fail(format_args!(
-                    "its socket still took connections {DEADLINE:?} after STOPPING=1"
+            match listening(&self.socket) {
+                Ok(false) => return,
+                Ok(true) if waited.elapsed() < DEADLINE => thread::sleep(POLL),
+                Ok(true) => self.running.fail(format_args!(
+                    "its socket still listened {DEADLINE:?} after STOPPING=1"
                 )),
                 Err(error) => self.running.fail(format_args!(
                     "connecting to {}: {error}",
@@ -318,7 +333,17 @@ impl Service {
 
     /// A new connection to the passed socket, whose reads time out at the deadline.
     pub fn connect(&mut self) -> UnixStream {
-        connect(&self.socket).unwrap_or_else(|error| {
+        self.connect_for(DEADLINE)
+    }
+
+    /// A new connection to the passed socket, whose reads time out after `read`. A connect that
+    /// fails, fails the check.
+    fn connect_for(&mut self, read: Duration) -> UnixStream {
+        let connected = UnixStream::connect(&self.socket).and_then(|stream| {
+            stream.set_read_timeout(Some(read))?;
+            Ok(stream)
+        });
+        connected.unwrap_or_else(|error| {
             self.running.fail(format_args!(
                 "connecting to {}: {error}",
                 self.socket.display()
@@ -338,12 +363,11 @@ impl Service {
     /// `GET /stall` from a thread of its own, once the service holds the request, which it does
     /// until [`Service::release`]. The thread returns what came back.
     ///
-    /// Its read has no timeout: a client that gave up would end the request itself, and so end a
-    /// stop that should outlast [`DEADLINE`]. The service's exit ends the read, and the check ends
-    /// the service, at [`DEADLINE`] at the latest.
+    /// The check connects before the thread starts, so a connect that fails, fails the check at
+    /// once. The read waits up to [`STALL_READ`].
     pub fn stall(&mut self) -> JoinHandle<io::Result<String>> {
-        let socket = self.socket.clone();
-        let request = thread::spawn(move || request(UnixStream::connect(&socket)?, "/stall"));
+        let stream = self.connect_for(STALL_READ);
+        let request = thread::spawn(move || request(stream, "/stall"));
         self.wait_for(
             "STALLING=1\n",
             "the /stall request never reached the service",
@@ -361,11 +385,20 @@ impl Service {
     }
 }
 
-/// A connection to the socket at `at`, whose reads time out at the deadline.
-fn connect(at: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(at)?;
-    stream.set_read_timeout(Some(DEADLINE))?;
-    Ok(stream)
+/// Whether the socket at `at` still listens, asked by a connect that never waits, so a listener
+/// nothing accepts from cannot hold the check once its backlog fills. A connect the backlog
+/// takes, or one a full backlog turns away (`EAGAIN`, never `EINPROGRESS`, for a Unix stream
+/// socket), means it listens, and a refused one that it is gone.
+fn listening(at: &Path) -> io::Result<bool> {
+    let probe = socket2::Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    match probe.connect(&SockAddr::unix(at)?) {
+        Ok(()) => Ok(true),
+        Err(error) => match error.kind() {
+            io::ErrorKind::WouldBlock => Ok(true),
+            io::ErrorKind::ConnectionRefused => Ok(false),
+            _ => Err(error),
+        },
+    }
 }
 
 /// `GET path` on `stream`, and what came back before the server closed it or the read timed

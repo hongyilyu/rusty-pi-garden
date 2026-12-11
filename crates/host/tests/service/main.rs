@@ -21,10 +21,16 @@ use harness::{
 
 /// The checks only a debug build of the crate can run.
 #[cfg(debug_assertions)]
-const DEBUG_CHECKS: &[(&str, fn())] = &[(
-    "a debug build serves on its fallback port",
-    a_debug_build_serves_on_its_fallback_port,
-)];
+const DEBUG_CHECKS: &[(&str, fn())] = &[
+    (
+        "a debug build serves on its fallback port",
+        a_debug_build_serves_on_its_fallback_port,
+    ),
+    (
+        "a debug build whose fallback port is taken exits 1 before READY=1",
+        a_taken_fallback_port_exits_1,
+    ),
+];
 
 /// A build without debug assertions has no fallback to check.
 #[cfg(not(debug_assertions))]
@@ -44,6 +50,10 @@ fn main() -> ExitCode {
             usage_exits_64,
         ),
         ("no socket and no fallback exits 78", no_socket_exits_78),
+        (
+            "a socket passed to another process is no socket",
+            a_socket_for_another_process_is_none,
+        ),
         ("two sockets exit 78", two_sockets_exit_78),
         ("a TCP socket exits 78", a_tcp_socket_exits_78),
         ("a datagram socket exits 78", a_datagram_socket_exits_78),
@@ -82,7 +92,7 @@ fn main() -> ExitCode {
             a_dropped_serving_stops,
         ),
         (
-            "Journal::Service prefixes every line and splits them by priority",
+            "Journal::Service prefixes each message and splits them by priority",
             service_journal,
         ),
         (
@@ -98,9 +108,23 @@ fn main() -> ExitCode {
             a_panic_is_quiet,
         ),
     ];
+    // As libtest reads its arguments: the first that is not a flag keeps only the checks whose
+    // names contain it, so `-- <name>` runs one, and `--list` names them instead of running them.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let filter = args.iter().find(|arg| !arg.starts_with('-'));
+    let chosen = checks
+        .iter()
+        .chain(DEBUG_CHECKS)
+        .filter(|(name, _)| filter.is_none_or(|filter| name.contains(filter.as_str())));
+    if args.iter().any(|arg| arg == "--list") {
+        for (name, _) in chosen {
+            println!("{name}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
     std::fs::create_dir_all(run_dir()).expect("making the folder for this run's sockets");
     let mut failed = 0;
-    for (name, check) in checks.iter().chain(DEBUG_CHECKS) {
+    for (name, check) in chosen {
         match std::panic::catch_unwind(check) {
             Ok(()) => println!("ok: {name}"),
             Err(_) => {
@@ -136,13 +160,18 @@ fn usage_exits_64() {
     }
 }
 
+/// What the service writes when no socket is passed to it.
+const NO_SOCKET: &str = "<3>stopped: LISTEN_FDS: names no socket for this process; a release \
+                         build serves only on the socket its socket unit passes\n";
+
 fn no_socket_exits_78() {
-    refused(Passed::None).wrote(
-        78,
-        "",
-        "<3>stopped: LISTEN_FDS: names no socket for this process; a release build serves only on \
-         the socket its socket unit passes\n",
-    );
+    refused(Passed::None).wrote(78, "", NO_SOCKET);
+}
+
+/// listenfd's reading, which the crate takes: `LISTEN_PID` naming another process passes none.
+fn a_socket_for_another_process_is_none() {
+    let socket = UnixListener::bind(short_path("other")).expect("binding a socket");
+    refused(Passed::OtherPid(socket.into())).wrote(78, "", NO_SOCKET);
 }
 
 fn two_sockets_exit_78() {
@@ -219,8 +248,9 @@ fn stops_cleanly_at_ready(scenario: &str) {
 }
 
 /// The second SIGTERM lands once the stop has begun, where ruling 1 has it ignored. The check
-/// holds the stalled request through it and only then releases it, so a drain that cuts the
-/// request, or a stop the second signal ends, fails while the check holds it.
+/// holds the stalled request through it for [`Running::stays_running`]'s hold, and only then
+/// releases it, so a drain that cuts the request, or a stop the second signal ends, within the
+/// hold fails. The check pins a stop that waits at least the hold.
 fn until_done_waits() {
     let mut service = Service::start(&[("HOST_TEST_SCENARIO", "until-done")]);
     let request = service.stall();
@@ -238,8 +268,8 @@ fn until_done_waits() {
 }
 
 /// The check never releases the stall, so a second signal that never reaches the app fails at
-/// [`harness::DEADLINE`], and a stop that ends before the second signal fails while the check
-/// holds it.
+/// [`harness::DEADLINE`], and a stop that ends before the second signal fails, in the hold or at
+/// the signal, which the check sends only to a service still running.
 fn a_second_signal_can_cut_the_drain() {
     let mut service = Service::start(&[("HOST_TEST_SCENARIO", "second-signal-cuts")]);
     let request = service.stall();
@@ -274,8 +304,9 @@ fn at_most_cuts() {
 }
 
 /// The limit outlasts [`harness::DEADLINE`], so a stop that always waits the whole limit fails at
-/// it. The check holds the stalled request into the stop and only then releases it, so a drain
-/// that cuts it sooner fails while the check holds it.
+/// it. The check holds the stalled request into the stop for [`Running::stays_running`]'s hold,
+/// and only then releases it, so a drain that cuts the request within the hold fails. The check
+/// pins a drain of at least the hold, not one of the whole limit.
 fn at_most_lets_a_request_finish() {
     let mut service = Service::start(&[("HOST_TEST_SCENARIO", "at-most-60s")]);
     let request = service.stall();
@@ -371,23 +402,46 @@ fn a_debug_build_serves_on_its_fallback_port() {
     outcome.wrote(0, &served_lines(&addr), "");
 }
 
+/// The check holds the port the service is to bind, so the bind fails, and the service must exit
+/// 1 before READY=1.
+#[cfg(debug_assertions)]
+fn a_taken_fallback_port_exits_1() {
+    let held = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = held.local_addr().expect("the held port's address");
+    // A second bind of the held port, as the service makes, so the expected line quotes the OS's
+    // own words for its failure.
+    let taken = TcpListener::bind(addr).expect_err("a second bind of the held port");
+    let addr = addr.to_string();
+    let mut running = Running::start(Passed::None, &[("HOST_TEST_PORT", addr.as_str())], &[]);
+    match running.notified("READY=1\n", "it neither exited nor sent READY=1") {
+        Ok(()) => running.fail(format_args!("it sent READY=1 on a port the check holds")),
+        Err(outcome) => outcome.wrote(
+            1,
+            "",
+            &format!("<3>stopped: serve: binding the loopback port: {taken}\n"),
+        ),
+    }
+}
+
+/// A message with a newline passes unchanged, so its second line has no prefix, in this check
+/// and the next.
 fn service_journal() {
     for env in [
         &[("HOST_TEST_SCENARIO", "lines")][..],
         &[("HOST_TEST_SCENARIO", "lines"), ("JOURNAL_STREAM", "8:1")],
     ] {
-        run(&[], env).wrote(0, "<6>news\n<4>refused\n", "<3>stopped\n");
+        run(&[], env).wrote(0, "<6>news\n<6>two\nlines\n<4>refused\n", "<3>stopped\n");
     }
 }
 
 fn command_journal() {
     let lines = ("HOST_TEST_SCENARIO", "lines");
     let command = ("HOST_TEST_JOURNAL", "command");
-    run(&[], &[lines, command]).wrote(0, "", "news\nrefused\nstopped\n");
+    run(&[], &[lines, command]).wrote(0, "", "news\ntwo\nlines\nrefused\nstopped\n");
     run(&[], &[lines, command, ("JOURNAL_STREAM", "8:1")]).wrote(
         0,
         "",
-        "<6>news\n<4>refused\n<3>stopped\n",
+        "<6>news\n<6>two\nlines\n<4>refused\n<3>stopped\n",
     );
 }
 

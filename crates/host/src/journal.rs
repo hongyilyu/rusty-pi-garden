@@ -138,4 +138,11 @@ mod tests {
         );
         assert_eq!(capture::finish(), "");
     }
+
+    #[test]
+    fn a_message_with_a_newline_is_captured_unchanged() {
+        capture::start();
+        Journal::Service.line(Priority::Info, format_args!("two\nlines"));
+        assert_eq!(capture::finish(), "<6>two\nlines\n");
+    }
 }

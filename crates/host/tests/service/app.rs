@@ -70,7 +70,7 @@ fn failed<E: fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Stopped {
 
 /// What a check has the service do, named by `HOST_TEST_SCENARIO`.
 enum Scenario {
-    /// `lines`: a line at each priority, then exit 0.
+    /// `lines`: a line at each priority, and one message with a newline in it, then exit 0.
     Lines,
     /// `panic`: a panic whose message would put a person's data in the journal.
     Panic,
@@ -121,6 +121,7 @@ impl Scenario {
         match self {
             Scenario::Lines => {
                 journal().line(Priority::Info, format_args!("news"));
+                journal().line(Priority::Info, format_args!("two\nlines"));
                 journal().line(Priority::Warning, format_args!("refused"));
                 journal().line(Priority::Error, format_args!("stopped"));
                 Ok(())
