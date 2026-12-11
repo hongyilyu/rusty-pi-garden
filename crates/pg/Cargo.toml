@@ -1,0 +1,20 @@
+[package]
+name = "pg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Opens an app's PostgreSQL pool, applies its migrations in one bounded transaction, and names every failure by a class each app maps to its exit code."
+
+[dependencies]
+# No TLS feature: every connection this crate makes pins ssl_mode(Disable), and a TLS feature here
+# would reach every app's release build. No `macros`: each app keeps its own `sqlx::migrate!()`,
+# which reads the calling crate's migrations folder.
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
+# The fixed texts of StoreError and OpenError.
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
