@@ -298,6 +298,12 @@ fn a_refusal_is_the_forms_fault_a_wrong_address_or_the_gates_own_status() {
             StatusCode::UNAUTHORIZED,
         ),
         (
+            Said::Gate(Refusal::Cloudflare(VerifyError::Token(
+                TokenError::Invalid(Check::Audience),
+            ))),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
             Said::Gate(Refusal::Cloudflare(VerifyError::Keys(
                 KeysError::Unavailable,
             ))),
@@ -377,7 +383,7 @@ mod verified {
     use super::support::team::{ADMIN_AUD, admin_gate, headers, login};
     use super::*;
 
-    /// The Public URL these saves are sent to.
+    /// The origin these saves come from, and the one the gate takes writes from.
     const PUBLIC: &str = "https://h.test";
 
     fn public() -> url::Origin {
@@ -402,9 +408,9 @@ mod verified {
         }
     }
 
-    /// The refusals a real gate gives a save whose login does not fit the form's values: a login
-    /// for another application, one signed by a key that is not the team's, and none. Each is
-    /// 401, and names the field it is about.
+    /// The refusals a real gate gives a save: a login for another application, one signed by a
+    /// key that is not the team's, and no login. A setup page answers each 401, and names the
+    /// field it is about, if any. No login names none.
     #[tokio::test]
     async fn a_real_gates_refusal_is_said_for_the_field_it_is_about() {
         let team = access_fake::Team::start().await;
@@ -429,7 +435,8 @@ mod verified {
                 .await
                 .unwrap_err();
             assert_eq!(refused, refusal);
-            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{refused:?}");
+            let answered = Refused::<Column, &str>::Gate(refused).status();
+            assert_eq!(answered, StatusCode::UNAUTHORIZED, "{refused:?}");
             assert_eq!(gate_said(refused, "herald").1, field, "{refused:?}");
         }
     }

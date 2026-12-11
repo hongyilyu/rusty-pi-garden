@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -64,17 +65,38 @@ fn shell(site: &Site) -> impl IntoView + use<> {
     }
 }
 
-/// A folder for `test` under cargo's scratch folder for this crate's tests. A debug and a release
-/// run share that scratch folder, as do two runs at once, so each process takes a folder of its
-/// own.
-fn scratch(test: &str) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()))
+/// A folder for one test under cargo's scratch folder for this crate's tests, removed when it is
+/// dropped, a failing test's included. A debug and a release run share that scratch folder, as do
+/// two runs at once, so each process takes a folder of its own.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// The folder for `test`, not made yet.
+    fn new(test: &str) -> Scratch {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let scratch = Scratch(path.join(format!("{test}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        scratch
+    }
 }
 
-/// A site root of its own for `test`, in [`scratch`], with `pkg/` holding `files`.
-fn site_root(test: &str, files: &[(&str, &[u8])]) -> PathBuf {
-    let root = scratch(test);
-    let _ = std::fs::remove_dir_all(&root);
+impl Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A site root of its own for `test`, a [`Scratch`] with `pkg/` holding `files`.
+fn site_root(test: &str, files: &[(&str, &[u8])]) -> Scratch {
+    let root = Scratch::new(test);
     std::fs::create_dir_all(root.join("pkg")).unwrap();
     for (name, bytes) in files {
         std::fs::write(root.join("pkg").join(name), bytes).unwrap();
@@ -277,8 +299,7 @@ fn a_missing_empty_or_odd_bundle_file_is_named_with_the_folder() {
         Err("app.js".to_owned())
     );
 
-    let root = scratch("no-site-at-all");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = Scratch::new("no-site-at-all");
     assert_eq!(site(&root).check().unwrap_err().file, "app.js");
 
     // A relative site root, as `site` beside the binary is, is named against the working
