@@ -108,15 +108,18 @@ fn main() -> ExitCode {
             a_panic_is_quiet,
         ),
     ];
-    // As libtest reads its arguments: the first that is not a flag keeps only the checks whose
-    // names contain it, so `-- <name>` runs one, and `--list` names them instead of running them.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let filter = args.iter().find(|arg| !arg.starts_with('-'));
+    let selection = match Selection::from_args(std::env::args().skip(1)) {
+        Ok(selection) => selection,
+        Err(arg) => {
+            eprintln!("tests/service: {arg}");
+            return ExitCode::from(2);
+        }
+    };
     let chosen = checks
         .iter()
         .chain(DEBUG_CHECKS)
-        .filter(|(name, _)| filter.is_none_or(|filter| name.contains(filter.as_str())));
-    if args.iter().any(|arg| arg == "--list") {
+        .filter(|(name, _)| selection.chooses(name));
+    if selection.list {
         for (name, _) in chosen {
             println!("{name}: test");
         }
@@ -138,6 +141,95 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Which checks a run takes, read from its arguments as libtest reads them, so that `cargo test`'s
+/// arguments, which reach every test binary, narrow this one only as they narrow the others.
+#[derive(Default)]
+struct Selection {
+    /// Names to keep: a check runs when its name contains one, or equals one under `--exact`.
+    /// None keeps every check.
+    filters: Vec<String>,
+    /// Names to leave out, with `--skip`, by the same match.
+    skips: Vec<String>,
+    exact: bool,
+    /// `--ignored`: only ignored checks run, and this runner ignores none.
+    only_ignored: bool,
+    /// `--list`: name the checks instead of running them.
+    list: bool,
+}
+
+impl Selection {
+    /// libtest's flags that take a value, which never name a check.
+    const VALUED: [&str; 6] = [
+        "--test-threads",
+        "--format",
+        "--color",
+        "--logfile",
+        "--shuffle-seed",
+        "-Z",
+    ];
+    /// libtest's flags that change only how checks run or report, which this runner ignores.
+    const IGNORED: [&str; 12] = [
+        "--nocapture",
+        "--no-capture",
+        "--show-output",
+        "--quiet",
+        "-q",
+        "--test",
+        "--bench",
+        "--include-ignored",
+        "--report-time",
+        "--ensure-time",
+        "--shuffle",
+        "--force-run-in-process",
+    ];
+
+    /// The selection, or why an argument cannot be read, so no flag narrows the run unseen.
+    fn from_args(args: impl IntoIterator<Item = String>) -> Result<Selection, String> {
+        let mut selection = Selection::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with('-') => (flag.to_owned(), Some(value)),
+                _ => (arg.clone(), None),
+            };
+            match flag.as_str() {
+                "--list" => selection.list = true,
+                "--exact" => selection.exact = true,
+                "--ignored" => selection.only_ignored = true,
+                "--skip" => match inline.map(str::to_owned).or_else(|| args.next()) {
+                    Some(skip) => selection.skips.push(skip),
+                    None => return Err(format!("{arg} needs a value")),
+                },
+                flag if Self::VALUED.contains(&flag) => {
+                    if inline.is_none() && args.next().is_none() {
+                        return Err(format!("{arg} needs a value"));
+                    }
+                }
+                flag if Self::IGNORED.contains(&flag) => {}
+                flag if flag.starts_with('-') => {
+                    return Err(format!("{arg} is not an argument this runner takes"));
+                }
+                _ => selection.filters.push(arg),
+            }
+        }
+        Ok(selection)
+    }
+
+    fn matches(&self, name: &str, pattern: &str) -> bool {
+        if self.exact {
+            name == pattern
+        } else {
+            name.contains(pattern)
+        }
+    }
+
+    fn chooses(&self, name: &str) -> bool {
+        !self.only_ignored
+            && (self.filters.is_empty() || self.filters.iter().any(|f| self.matches(name, f)))
+            && !self.skips.iter().any(|skip| self.matches(name, skip))
     }
 }
 

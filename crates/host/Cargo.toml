@@ -42,6 +42,9 @@ tokio = { version = "1.53.1", features = ["net", "signal", "sync", "time"], opti
 # and `macros` for its `select!` on the server and the signals, listed although axum's `tokio`
 # feature turns it on too.
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+# The stop probe's nonblocking connect (`Type::STREAM.nonblocking()` needs `all`), named here so
+# the tests do not lean on the optional dependency above.
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [lints]
 workspace = true
