@@ -31,6 +31,9 @@ tower-http = { version = "0.6.11", default-features = false, features = ["fs", "
 url = "2.5.8"
 
 [dev-dependencies]
+# Real signed logins for the tests that need a gate to verify one. Only a debug build of `access`
+# fetches its keys over plain http, so those tests are debug-only.
+access-fake = { path = "../access-fake" }
 # A streamed body, as Leptos streams a page.
 futures-util = { version = "0.3.34", default-features = false }
 # The pages of the site the tests render, server side.

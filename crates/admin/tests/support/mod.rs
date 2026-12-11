@@ -103,3 +103,36 @@ impl Gate for Open {
         match *refusal {}
     }
 }
+
+/// A fake Access team's logins, verified by a real admin gate. Only a debug build of `access`
+/// fetches the fake team's keys, over plain http.
+#[cfg(debug_assertions)]
+pub mod team {
+    use access::{AdminGate, Auth, cloudflare};
+    use axum::extract::Request;
+    use axum::http::HeaderValue;
+
+    /// The admin application's audience tag in these tests.
+    pub const ADMIN_AUD: &str = "admin-application";
+
+    /// An admin gate for `team`'s logins to the admin application, with writes from `origin`.
+    pub fn admin_gate(team: &access_fake::Team, origin: url::Origin) -> AdminGate {
+        let url = cloudflare::dev_team(&team.issuer()).unwrap();
+        let verifier = cloudflare::Team::new(&url, |_| {}).unwrap();
+        AdminGate::new(Auth::Cloudflare(verifier.login(ADMIN_AUD)), origin)
+    }
+
+    /// `request` with `token` as its one `Cf-Access-Jwt-Assertion`.
+    pub fn with_login(mut request: Request, token: &str) -> Request {
+        let token = HeaderValue::from_str(token).unwrap();
+        request
+            .headers_mut()
+            .insert("cf-access-jwt-assertion", token);
+        request
+    }
+
+    /// `team`'s login to `aud`, as the owner.
+    pub fn login(team: &access_fake::Team, aud: &str) -> String {
+        team.token(&team.login_claims(aud, "owner@example.com"))
+    }
+}

@@ -360,21 +360,24 @@ fn the_gates_refusal_is_said_with_the_field_it_is_about() {
     }
 }
 
-/// `Auth::Skip` admits a write with no login, and exists in a debug build only.
+/// A real login from a fake team. Only a debug build of `access` fetches the fake team's keys.
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
-    use access::{AdminGate, Auth};
     use admin::setup::admit_save;
     use axum::http::header::ORIGIN;
-    let gate = AdminGate::new(Auth::Skip, Url::parse("https://h.test").unwrap().origin());
-    let from = |origin: &'static str| {
+    use support::team::{ADMIN_AUD, admin_gate, login};
+    let team = access_fake::Team::start().await;
+    let gate = admin_gate(&team, Url::parse("https://h.test").unwrap().origin());
+    let owner = login(&team, ADMIN_AUD);
+    let sent = |origin: &'static str| {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_static(origin));
+        headers.insert("cf-access-jwt-assertion", owner.parse().unwrap());
         headers
     };
     assert!(
-        admit_save(&gate, &Method::POST, &from("https://h.test"))
+        admit_save(&gate, &Method::POST, &sent("https://h.test"))
             .await
             .is_ok()
     );
@@ -383,7 +386,44 @@ async fn a_save_is_admitted_only_as_a_write_from_the_public_url() {
         // A gate admits a GET as a read, which a save never takes.
         (Method::GET, "https://h.test"),
     ] {
-        let refused = admit_save(&gate, &method, &from(origin)).await.unwrap_err();
+        let refused = admit_save(&gate, &method, &sent(origin)).await.unwrap_err();
         assert_eq!(refused, Refusal::CrossOrigin, "{method} {origin}");
+    }
+}
+
+/// What a setup page says for the refusals a real gate gives the form's values: a login for
+/// another application, a login another team signed, and none. The gate's own refusal, not one
+/// a test made up, picks the sentence and the field.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_real_gates_refusal_is_said_for_the_field_it_is_about() {
+    use admin::setup::admit_save;
+    use axum::http::header::ORIGIN;
+    use support::team::{ADMIN_AUD, admin_gate, login};
+    let team = access_fake::Team::start().await;
+    let gate = admin_gate(&team, Url::parse("https://h.test").unwrap().origin());
+    let forged = team.forged(&team.login_claims(ADMIN_AUD, "owner@example.com"));
+    for (token, field) in [
+        (
+            Some(login(&team, "family-application")),
+            Some(GateField::AdminAudience),
+        ),
+        (Some(forged), Some(GateField::TeamDomain)),
+        (None, None),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_static("https://h.test"));
+        if let Some(token) = &token {
+            headers.insert("cf-access-jwt-assertion", token.parse().unwrap());
+        }
+        let refused = admit_save(&gate, &Method::POST, &headers)
+            .await
+            .unwrap_err();
+        let (said, named) = gate_said(refused, "herald");
+        assert_eq!(named, field, "{refused:?}: {said}");
+        assert_eq!(
+            Refused::<Column, &str>::Gate(refused).status(),
+            refused.status()
+        );
     }
 }

@@ -190,13 +190,17 @@ async fn an_admitted_request_carries_its_pass_and_the_nonce_its_policy_names() {
     );
 }
 
-/// `Auth::Skip` admits a write with no login, and exists in a debug build only.
+/// A real login to the admin application, from a fake team. Only a debug build of `access`
+/// fetches the fake team's keys.
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn an_admin_gates_write_carries_one_write_and_a_read_none() {
     use admin::Grant;
     use support::from_the_app;
-    let gate = AdminGate::new(Auth::Skip, app());
+    use support::team::{ADMIN_AUD, admin_gate, login, with_login};
+    let team = access_fake::Team::start().await;
+    let gate = admin_gate(&team, app());
+    let owner = login(&team, ADMIN_AUD);
     let router = Router::new().fallback(|request: Request| async move {
         let grant = request.extensions().get::<Grant>().unwrap();
         let wrote = grant.take().is_ok();
@@ -209,7 +213,7 @@ async fn an_admin_gates_write_carries_one_write_and_a_read_none() {
         (from_the_app(Method::POST, "/admin/clients"), "wrote"),
         (request(Method::GET, "/admin"), "read"),
     ] {
-        let answer = exchange(&app, sent).await;
+        let answer = exchange(&app, with_login(sent, &owner)).await;
         assert_eq!(answer.status(), StatusCode::OK);
         assert_eq!(body_of(answer).await, said);
     }
