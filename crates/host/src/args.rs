@@ -1,24 +1,16 @@
-//! The binary's arguments after the program name, read before anything reads the environment.
-//!
-//! | Arguments | [`Command`] | What the app does |
-//! | --- | --- | --- |
-//! | none | [`Command::Serve`] | serves, as reeve's unit runs it |
-//! | exactly `--version` | [`Command::Version`] | prints its [`crate::Version`] to stdout and exits [`crate::Exit::Clean`], reading no environment and binding nothing, as reeve's deploy runs it (D91) |
-//! | anything else | [`Command::Usage`] | prints [`Usage`] to stderr and exits [`crate::Exit::Usage`] |
-//!
-//! So `cameo --verison` exits 64 rather than serving.
-
 use std::ffi::OsString;
 use std::fmt;
 
-/// What the arguments ask for.
+/// What the arguments ask for, read before anything reads the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// No arguments: serve.
+    /// No arguments: serve, as reeve's unit runs it.
     Serve,
-    /// Exactly `--version`.
+    /// Exactly `--version`: print the [`crate::Version`] line to stdout and exit
+    /// [`crate::Exit::Clean`], reading no environment and binding nothing, as reeve's deploy runs
+    /// it (D91).
     Version,
-    /// Anything else.
+    /// Anything else: print [`Usage`] to stderr and exit [`crate::Exit::Usage`].
     Usage,
 }
 

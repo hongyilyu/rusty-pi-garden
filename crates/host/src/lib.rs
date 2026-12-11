@@ -7,11 +7,11 @@
 //! - [`Version`]: `<name> <version>[ (<sha>)]`, as reeve's deploy reads `--version`.
 //! - [`Journal`]: the line writer, with its `<N>` priority prefix, and [`quiet_panics`], which
 //!   keeps a panic's message out of the journal.
-//! - [`Socket`] and [`Fallback`]: the one listening Unix stream socket systemd passes, refused
-//!   with a [`Refusal`] otherwise, and in a debug build a port on 127.0.0.1 in its place.
-//! - [`Signals`], [`ready`], [`Listener::serve`], and [`Serving::stop`] with a [`Drain`]: from
-//!   READY=1 to the stop, in the order `serve`'s docs give.
-//! - [`Clock`]: the wall clock an app injects.
+//! - `Socket` and `Fallback`: the one listening Unix stream socket systemd passes, refused with a
+//!   `Refusal` otherwise, and in a debug build a port on 127.0.0.1 in its place.
+//! - `Signals`, `ready`, `Listener::serve`, and `Serving::stop` with a `Drain`: from READY=1 to
+//!   the stop, in the order `Listener::serve`'s docs give.
+//! - `Clock`: the wall clock an app injects.
 //!
 //! An app keeps what is its own: each line's text, its errors and where each sits in [`Exit`],
 //! its config and the names of its variables, its routers, its start order, and its workers.
@@ -24,8 +24,8 @@
 //!
 //! | Feature | Default | Adds |
 //! | --- | --- | --- |
-//! | `serve` | yes | [`Socket`], [`Signals`], [`ready`], and serving on axum. Linux only, like the apps |
-//! | `clock` | yes | [`Clock`], on jiff |
+//! | `serve` | yes | `Socket`, `Signals`, `ready`, and serving on axum. Linux only, like the apps |
+//! | `clock` | yes | `Clock`, on jiff |
 //! | `test-support` | no | `journal::capture`, and `ListenAt::socket`, for an app's own tests from its `[dev-dependencies]` |
 //!
 //! A crate that serves nothing, such as an app's core crate that only places its errors in

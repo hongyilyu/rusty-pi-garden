@@ -1,25 +1,3 @@
-//! Where the service listens: on the one socket systemd passes the process (`LISTEN_FDS`), a Unix
-//! stream socket that the service's socket unit holds at `/run/<service>/http.sock` (reeve D14,
-//! D66). The service binds nothing of its own, and a request that arrives while it starts or
-//! restarts waits in the socket's backlog rather than being refused.
-//!
-//! A debug build of this crate that is passed no socket can listen on a port on 127.0.0.1
-//! instead, for local runs and tests: the app's [`Fallback::loopback`]. A build without debug
-//! assertions, as `--release` makes it, has no such function and no TCP arm, so a release binds
-//! nothing whatever its environment says. Every other public item, and every variant of a public
-//! enum, is in both builds, so an app's code builds whichever way a profile sets this crate's
-//! debug assertions and the app's own.
-//!
-//! The variable that names a debug build's port, such as `BIND_ADDR`, is the app's: its config
-//! reads it and parses it with [`LoopbackPort::parse`]. The garden's rule for it, and for any
-//! other debug-only variable, is that a release build does not look: it has no field for one and
-//! never reads it, so a release started with one set ignores it.
-//!
-//! What counts as passed is listenfd's reading of the environment. `LISTEN_FDS` unset, `0`, or
-//! not a number, or `LISTEN_PID` naming another process, passes no socket. An unset `LISTEN_PID`
-//! is accepted, and `LISTEN_FDS_FIRST_FD` moves the first fd from 3. The checks of kind and of
-//! listening apply to whichever fd that names.
-
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -34,6 +12,12 @@ use tokio::net::UnixListener;
 pub const LISTEN_FDS: &str = "LISTEN_FDS";
 
 /// Where the server is to listen, found before the runtime starts.
+///
+/// A service listens on the one socket systemd passes the process (`LISTEN_FDS`), a Unix stream
+/// socket that the service's socket unit holds at `/run/<service>/http.sock` (reeve D14, D66).
+/// Outside a debug build's [`Fallback`], the service binds nothing of its own, and a request
+/// that arrives while it starts or restarts waits in the socket's backlog rather than being
+/// refused.
 #[derive(Debug)]
 pub struct Socket(Taken);
 
@@ -89,6 +73,11 @@ impl Fallback {
 
 /// A port on `127.0.0.1`, the only address a debug build listens on. The type holds only the
 /// port, never 0, so nothing can make it another address or a port the OS picks.
+///
+/// The variable that names a debug build's port, such as `BIND_ADDR`, is the app's: its config
+/// reads it and parses it with [`LoopbackPort::parse`]. The garden's rule for it, and for any
+/// other debug-only variable, is that a release build does not look: it has no field for one and
+/// never reads it, so a release started with one set ignores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopbackPort(NonZeroU16);
 
@@ -179,6 +168,11 @@ impl Socket {
     /// The socket systemd passed this process, or else `fallback`. listenfd unsets
     /// `LISTEN_FDS` and `LISTEN_PID`, so this runs before any thread starts, and a process the
     /// service starts does not take them for its own.
+    ///
+    /// What counts as passed is listenfd's reading of the environment. `LISTEN_FDS` unset, `0`,
+    /// or not a number, or `LISTEN_PID` naming another process, passes no socket. An unset
+    /// `LISTEN_PID` is accepted, and `LISTEN_FDS_FIRST_FD` moves the first fd from 3. The checks
+    /// of kind and of listening apply to whichever fd that names.
     pub fn from_process(fallback: Fallback) -> Result<Socket, Refusal> {
         Socket::from_passed(ListenFd::from_env(), fallback)
     }
@@ -227,7 +221,6 @@ impl Socket {
                 let listener = tokio::net::TcpListener::bind(port.addr())
                     .await
                     .map_err(ListenError::Bind)?;
-                // The port is never 0, so the bound address is the one asked for.
                 Ok((
                     Listener(Bound::Tcp(listener)),
                     ListenAt(port.addr().to_string()),
@@ -258,13 +251,7 @@ impl fmt::Display for ListenError {
     }
 }
 
-impl std::error::Error for ListenError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ListenError::Socket(error) | ListenError::Bind(error) => Some(error),
-        }
-    }
-}
+impl std::error::Error for ListenError {}
 
 /// Where a listener listens, for the app's `listening` line: the socket's path, or a debug
 /// build's address. Only [`Socket::listen`] makes one, from the socket itself, so the line can
@@ -274,7 +261,7 @@ pub struct ListenAt(String);
 
 impl ListenAt {
     /// The socket at `path`, for an app's own test of its `listening` line.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn socket(path: &str) -> ListenAt {
         ListenAt(path.to_owned())
     }

@@ -7,7 +7,7 @@ The app's side of reeve's hosting contract (reeve `docs/design.md`, section 1). 
 | `Command::parse` | No arguments serves. Exactly `--version` prints the `Version` line. Anything else is the `Usage` line and exit 64. |
 | `Exit` | The exit table reeve's unit reads: `Clean` 0, `Usage` 64, `DataErr` 65, `Config` 78, `Failure` 1. |
 | `Version` | `<name> <version>[ (<sha>)]`, the line reeve's `names_version` accepts. Built in a `const`, so a malformed `GIT_SHA` fails the build. |
-| `Journal`, `Priority` | The line writer with its `<N>` prefix. `test-support` adds `journal::capture` for an app's tests. |
+| `Journal`, `Priority` | The line writer with its `<N>` prefix. `test-support` adds `journal::capture`, and `ListenAt::socket`, for an app's tests. |
 | `quiet_panics` | A panic hook that reads neither the message nor the location, and calls the app's line. |
 | `Socket`, `Fallback`, `Refusal` | The one listening Unix stream socket systemd passes in `LISTEN_FDS`, or a debug build's port on 127.0.0.1. |
 | `Signals`, `ready`, `Listener::serve`, `Serving::stop`, `Drain` | SIGTERM and SIGINT watched before READY=1, then serving on axum until the stop and its drain. |
@@ -29,53 +29,53 @@ An app that builds its library twice, once with `ssr` and once with `hydrate`, a
 
 ```rust
 const VERSION: host::Version =
-	host::Version::new("herald", env!("CARGO_PKG_VERSION"), option_env!("GIT_SHA"));
+    host::Version::new("herald", env!("CARGO_PKG_VERSION"), option_env!("GIT_SHA"));
 const DRAIN: host::Drain = host::Drain::AtMost(Duration::from_secs(1));
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-	host::quiet_panics(logs::panicked);
-	match host::Command::parse(args) {
-		host::Command::Serve => {}
-		host::Command::Version => {
-			logs::version(VERSION);
-			return host::Exit::Clean.into();
-		}
-		host::Command::Usage => {
-			logs::usage(VERSION.usage());
-			return host::Exit::Usage.into();
-		}
-	}
-	match start() {
-		Ok(()) => host::Exit::Clean.into(),
-		Err(error) => {
-			logs::fatal(&error);
-			error.exit().into()
-		}
-	}
+    host::quiet_panics(logs::panicked);
+    match host::Command::parse(args) {
+        host::Command::Serve => {}
+        host::Command::Version => {
+            logs::version(VERSION);
+            return host::Exit::Clean.into();
+        }
+        host::Command::Usage => {
+            logs::usage(VERSION.usage());
+            return host::Exit::Usage.into();
+        }
+    }
+    match start() {
+        Ok(()) => host::Exit::Clean.into(),
+        Err(error) => {
+            logs::fatal(&error);
+            error.exit().into()
+        }
+    }
 }
 
 fn start() -> Result<(), StartError> {
-	let config = Config::from_process()?;
-	// Before the runtime starts any thread, since taking the socket unsets LISTEN_FDS.
-	let socket = host::Socket::from_process(fallback(&config)).map_err(|refusal| {
-		ConfigError::Invalid { name: host::LISTEN_FDS, reason: refusal.reason() }
-	})?;
-	let runtime = tokio::runtime::Runtime::new().map_err(StartError::Runtime)?;
-	runtime.block_on(serve(config, socket))
+    let config = Config::from_process()?;
+    // Before the runtime starts any thread, since taking the socket unsets LISTEN_FDS.
+    let socket = host::Socket::from_process(fallback(&config)).map_err(|refusal| {
+        ConfigError::Invalid { name: host::LISTEN_FDS, reason: refusal.reason() }
+    })?;
+    let runtime = tokio::runtime::Runtime::new().map_err(StartError::Runtime)?;
+    runtime.block_on(serve(config, socket))
 }
 
 async fn serve(config: Config, socket: host::Socket) -> Result<(), StartError> {
-	let router = router(config).await?;
-	let mut signals = host::Signals::install().map_err(StartError::Signal)?;
-	let (listener, at) = socket.listen().await?;
-	host::ready(&signals).map_err(StartError::Notify)?;
-	logs::listening(&at, VERSION);
-	let mut serving = listener.serve(router);
-	tokio::select! {
-		served = &mut serving => return served.map_err(StartError::Serve),
-		() = signals.recv() => logs::shutting_down(),
-	}
-	serving.stop(DRAIN).await.map_err(StartError::Serve)
+    let router = router(config).await?;
+    let mut signals = host::Signals::install().map_err(StartError::Signal)?;
+    let (listener, at) = socket.listen().await?;
+    host::ready(&signals).map_err(StartError::Notify)?;
+    logs::listening(&at, VERSION);
+    let mut serving = listener.serve(router);
+    tokio::select! {
+        served = &mut serving => return served.map_err(StartError::Serve),
+        () = signals.recv() => logs::shutting_down(),
+    }
+    serving.stop(DRAIN).await.map_err(StartError::Serve)
 }
 ```
 
@@ -111,6 +111,8 @@ cargo clippy -p host --all-targets --no-default-features -- -D warnings
 cargo test -p host
 cargo test -p host --release
 cargo test -p host --config 'profile.dev.package.host.debug-assertions=false'
+RUSTDOCFLAGS='-D warnings' cargo doc -p host --no-deps
+RUSTDOCFLAGS='-D warnings' cargo doc -p host --no-deps --no-default-features
 ```
 
-The last two run the checks without debug assertions, as a release builds the crate.
+The release and `debug-assertions=false` runs check the crate without debug assertions, as a release builds it. The doc builds keep every doc link resolving with and without the default features.

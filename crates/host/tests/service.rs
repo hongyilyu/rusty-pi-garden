@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -29,10 +29,16 @@ const VERSION: Version = Version::new("host-test", env!("CARGO_PKG_VERSION"), No
 
 /// The checks only a debug build of the crate can run.
 #[cfg(debug_assertions)]
-const DEBUG_CHECKS: &[(&str, fn())] = &[(
-    "a debug build serves on its fallback port",
-    a_debug_build_serves_on_its_fallback_port,
-)];
+const DEBUG_CHECKS: &[(&str, fn())] = &[
+    (
+        "a debug build serves on its fallback port",
+        a_debug_build_serves_on_its_fallback_port,
+    ),
+    (
+        "a Serving dropped without stop closes its connections",
+        a_dropped_serving_stops,
+    ),
+];
 
 /// A build without debug assertions has no fallback to check.
 #[cfg(not(debug_assertions))]
@@ -119,7 +125,7 @@ fn panicked() {
     );
 }
 
-/// The service: the order of `host::serve`'s module docs, with the drain, the fallback, the
+/// The service: the order of `host::Listener::serve`'s docs, with the drain, the fallback, the
 /// journal and the faults the checks set.
 fn service() -> Exit {
     quiet_panics(panicked);
@@ -150,7 +156,16 @@ fn service() -> Exit {
     };
     let drain = match std::env::var("HOST_TEST_DRAIN").as_deref() {
         Ok("until-done") => Drain::UntilDone,
-        _ => Drain::AtMost(Duration::from_millis(300)),
+        Ok("at-most-300ms") | Err(std::env::VarError::NotPresent) => {
+            Drain::AtMost(Duration::from_millis(300))
+        }
+        other => {
+            journal().line(
+                Priority::Error,
+                format_args!("stopped: HOST_TEST_DRAIN names no drain: {other:?}"),
+            );
+            return Exit::Config;
+        }
     };
     let socket = match Socket::from_process(fallback) {
         Ok(socket) => socket,
@@ -210,23 +225,22 @@ impl Drop for Running {
     }
 }
 
-impl Running {
-    /// This binary as the service, given `socket` at fd 3 as systemd passes one, and at fd 4
-    /// too when `count` is 2, its READY=1 to `notify`, and `env` besides.
-    fn start(
-        socket: Option<OwnedFd>,
-        count: u8,
-        notify: Option<&PathBuf>,
-        env: &[(&str, &str)],
-    ) -> Running {
-        Running::start_with(socket, count, notify, env, &[])
-    }
+/// What a check passes the service, as systemd passes sockets in `LISTEN_FDS`.
+enum Passed {
+    /// No socket, and no `LISTEN_FDS`.
+    None,
+    /// The socket at fd 3.
+    Once(OwnedFd),
+    /// The same socket at fd 3 and fd 4.
+    Twice(OwnedFd),
+}
 
-    /// As [`Running::start`], with `args` after the program name.
-    fn start_with(
-        socket: Option<OwnedFd>,
-        count: u8,
-        notify: Option<&PathBuf>,
+impl Running {
+    /// This binary as the service, given `passed`, its READY=1 to `notify`, `env` besides, and
+    /// `args` after the program name.
+    fn start(
+        passed: Passed,
+        notify: Option<&Path>,
         env: &[(&str, &str)],
         args: &[&str],
     ) -> Running {
@@ -236,18 +250,23 @@ impl Running {
             command.env("NOTIFY_SOCKET", notify);
         }
         command.envs(env.iter().copied());
-        let script = match count {
-            0 => r#"exec "$0" "$@""#,
-            1 => r#"exec 3<&0 0</dev/null; LISTEN_PID=$$ LISTEN_FDS=1 exec "$0" "$@""#,
-            2 => r#"exec 3<&0 4<&0 0</dev/null; LISTEN_PID=$$ LISTEN_FDS=2 exec "$0" "$@""#,
-            _ => panic!("up to two sockets, not {count}"),
+        let (script, stdin) = match passed {
+            Passed::None => (r#"exec "$0" "$@""#, Stdio::null()),
+            Passed::Once(socket) => (
+                r#"exec 3<&0 0</dev/null; LISTEN_PID=$$ LISTEN_FDS=1 exec "$0" "$@""#,
+                Stdio::from(socket),
+            ),
+            Passed::Twice(socket) => (
+                r#"exec 3<&0 4<&0 0</dev/null; LISTEN_PID=$$ LISTEN_FDS=2 exec "$0" "$@""#,
+                Stdio::from(socket),
+            ),
         };
         command
             .arg("-c")
             .arg(script)
             .arg(std::env::current_exe().unwrap())
             .args(args);
-        command.stdin(socket.map_or_else(Stdio::null, Stdio::from));
+        command.stdin(stdin);
         let child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -301,17 +320,16 @@ impl Running {
     }
 }
 
-/// The service run with `socket` passed `count` times, expected to refuse: its exit and its
-/// stderr.
-fn refused(socket: Option<OwnedFd>, count: u8) -> (ExitStatus, String) {
-    let mut running = Running::start(socket, count, None, &[]);
+/// The service run with `passed`, expected to refuse: its exit and its stderr.
+fn refused(passed: Passed) -> (ExitStatus, String) {
+    let mut running = Running::start(passed, None, &[], &[]);
     let (status, _) = running.exit();
     let (_, err) = running.output();
     (status, err)
 }
 
 fn no_socket_exits_78() {
-    let (status, err) = refused(None, 0);
+    let (status, err) = refused(Passed::None);
     assert_eq!(status.code(), Some(78));
     assert_eq!(
         err,
@@ -322,14 +340,14 @@ fn no_socket_exits_78() {
 
 fn two_sockets_exit_78() {
     let socket = UnixListener::bind(short_path("two")).unwrap();
-    let (status, err) = refused(Some(socket.into()), 2);
+    let (status, err) = refused(Passed::Twice(socket.into()));
     assert_eq!(status.code(), Some(78));
     assert_eq!(err, "<3>stopped: LISTEN_FDS: must be one socket\n");
 }
 
 fn a_tcp_socket_exits_78() {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (status, err) = refused(Some(socket.into()), 1);
+    let (status, err) = refused(Passed::Once(socket.into()));
     assert_eq!(status.code(), Some(78));
     assert_eq!(
         err,
@@ -339,7 +357,7 @@ fn a_tcp_socket_exits_78() {
 
 fn a_datagram_socket_exits_78() {
     let socket = UnixDatagram::bind(short_path("dgram")).unwrap();
-    let (status, err) = refused(Some(socket.into()), 1);
+    let (status, err) = refused(Passed::Once(socket.into()));
     assert_eq!(status.code(), Some(78));
     assert_eq!(
         err,
@@ -349,7 +367,7 @@ fn a_datagram_socket_exits_78() {
 
 fn a_connected_socket_exits_78() {
     let (socket, _other) = UnixStream::pair().unwrap();
-    let (status, err) = refused(Some(socket.into()), 1);
+    let (status, err) = refused(Passed::Once(socket.into()));
     assert_eq!(status.code(), Some(78));
     assert_eq!(
         err,
@@ -376,7 +394,7 @@ fn notified(notify: &UnixDatagram) -> String {
 }
 
 /// `GET path` over the socket at `at`, and everything that came back.
-fn get_unix(at: &PathBuf, path: &str) -> String {
+fn get_unix(at: &Path, path: &str) -> String {
     let mut stream = UnixStream::connect(at).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     write!(
@@ -391,7 +409,7 @@ fn get_unix(at: &PathBuf, path: &str) -> String {
 
 fn serves_and_stops_on_sigterm() {
     let (path, socket, notify_path, notify) = passed();
-    let mut running = Running::start(Some(socket.into()), 1, Some(&notify_path), &[]);
+    let mut running = Running::start(Passed::Once(socket.into()), Some(&notify_path), &[], &[]);
     assert_eq!(notified(&notify), "READY=1\n");
     let answer = get_unix(&path, "/healthz");
     assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
@@ -411,7 +429,7 @@ fn serves_and_stops_on_sigterm() {
 
 fn sigint_stops_it() {
     let (_, socket, notify_path, notify) = passed();
-    let mut running = Running::start(Some(socket.into()), 1, Some(&notify_path), &[]);
+    let mut running = Running::start(Passed::Once(socket.into()), Some(&notify_path), &[], &[]);
     assert_eq!(notified(&notify), "READY=1\n");
     running.signal("-INT");
     assert_eq!(running.exit().0.code(), Some(0));
@@ -419,7 +437,7 @@ fn sigint_stops_it() {
 
 fn sigterm_at_ready_is_clean() {
     let (_, socket, notify_path, notify) = passed();
-    let mut running = Running::start(Some(socket.into()), 1, Some(&notify_path), &[]);
+    let mut running = Running::start(Passed::Once(socket.into()), Some(&notify_path), &[], &[]);
     assert_eq!(notified(&notify), "READY=1\n");
     // No wait for the listening line: the signals were installed before READY=1 was sent.
     running.signal("-TERM");
@@ -432,7 +450,7 @@ fn sigterm_at_ready_is_clean() {
 fn stop_during_a_stalled_request(drain: &str) -> (ExitStatus, Duration, String) {
     let (path, socket, notify_path, notify) = passed();
     let env = [("HOST_TEST_DRAIN", drain)];
-    let mut running = Running::start(Some(socket.into()), 1, Some(&notify_path), &env);
+    let mut running = Running::start(Passed::Once(socket.into()), Some(&notify_path), &env, &[]);
     assert_eq!(notified(&notify), "READY=1\n");
     let request = thread::spawn(move || get_unix(&path, "/stall"));
     thread::sleep(Duration::from_millis(300));
@@ -450,7 +468,7 @@ fn until_done_waits() {
 }
 
 fn at_most_cuts() {
-    let (status, took, answer) = stop_during_a_stalled_request("300ms");
+    let (status, took, answer) = stop_during_a_stalled_request("at-most-300ms");
     assert_eq!(status.code(), Some(0));
     assert!(took < Duration::from_millis(1000), "stopped after {took:?}");
     assert_eq!(answer, "");
@@ -464,7 +482,7 @@ fn a_debug_build_serves_on_its_fallback_port() {
         .unwrap()
         .port();
     let addr = format!("127.0.0.1:{port}");
-    let mut running = Running::start(None, 0, None, &[("HOST_TEST_PORT", &addr)]);
+    let mut running = Running::start(Passed::None, None, &[("HOST_TEST_PORT", &addr)], &[]);
     let started = Instant::now();
     let answer = loop {
         if let Ok(mut stream) = std::net::TcpStream::connect(&addr) {
@@ -490,9 +508,59 @@ fn a_debug_build_serves_on_its_fallback_port() {
     );
 }
 
+/// Run in this process on the fallback port, since dropping a `Serving` is the app's code and not
+/// something a signal does. The runtime outlives the drop, so what closes the connection is the
+/// server's own stop, not the runtime's end.
+#[cfg(debug_assertions)]
+fn a_dropped_serving_stops() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let fallback = Fallback::loopback(host::LoopbackPort::parse(&addr).unwrap());
+    let socket = Socket::from_process(fallback).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut client = runtime.block_on(async {
+        let (listener, _) = socket.listen().await.unwrap();
+        let mut serving = listener.serve(Router::new().route("/healthz", get(|| async {})));
+        let connect = addr.clone();
+        let answered = tokio::task::spawn_blocking(move || {
+            let mut client = std::net::TcpStream::connect(&connect).unwrap();
+            write!(client, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(client.read(&mut byte).unwrap(), 1, "{head:?}");
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"), "{head:?}");
+            client
+        });
+        let client = tokio::select! {
+            served = &mut serving => panic!("served ended on its own: {served:?}"),
+            client = answered => client.unwrap(),
+        };
+        drop(serving);
+        client
+    });
+    client.set_read_timeout(Some(DEADLINE)).unwrap();
+    let read = client.read(&mut [0]);
+    assert!(
+        matches!(read, Ok(0)),
+        "the kept-alive connection is still open: {read:?}"
+    );
+    assert!(
+        std::net::TcpStream::connect(&addr).is_err(),
+        "still listening"
+    );
+    drop(runtime);
+}
+
 /// The service run with `args` and `env` and no socket: its exit, stdout and stderr.
 fn run(args: &[&str], env: &[(&str, &str)]) -> (ExitStatus, String, String) {
-    let mut running = Running::start_with(None, 0, None, env, args);
+    let mut running = Running::start(Passed::None, None, env, args);
     let (status, _) = running.exit();
     let (out, err) = running.output();
     (status, out, err)

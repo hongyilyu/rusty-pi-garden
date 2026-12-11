@@ -17,8 +17,8 @@
 //! `--version`'s line and [`crate::Usage`] answer a person, so they have no prefix and do not go
 //! through the writer. The app writes them itself.
 //!
-//! With the `test-support` feature, a test that calls `capture::start` reads the lines its
-//! own thread writes, exactly as the writer formats them.
+//! With the `test-support` feature, a test that calls `capture::start` reads every line its
+//! own thread writes, each with its `<N>` prefix in either mode.
 
 use std::fmt;
 use std::io::Write;
@@ -107,7 +107,10 @@ pub mod capture {
     /// thread has none.
     pub(super) fn write(level: u8, message: fmt::Arguments<'_>) -> bool {
         LINES.with(|lines| match lines.borrow_mut().as_mut() {
-            Some(buffer) => writeln!(buffer, "<{level}>{message}").is_ok(),
+            Some(buffer) => {
+                let _ = writeln!(buffer, "<{level}>{message}");
+                true
+            }
             None => false,
         })
     }

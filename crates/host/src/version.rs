@@ -1,14 +1,12 @@
-//! The version line: what `--version` prints, and what the `listening` line ends with.
-//!
-//! reeve reads a release's `--version` as `<service> <version>`, optionally followed by ` (`,
-//! the build's git commit as 7 to 40 lowercase hex digits, and `)` (reeve D91,
-//! `crates/core/src/systemd/parse.rs`, `names_version`). [`Version`] prints exactly that.
-
 use std::fmt;
 
 use crate::args::Usage;
 
 /// `<name> <version>`, or `<name> <version> (<sha>)` when the build set a commit.
+///
+/// reeve reads a release's `--version` as `<service> <version>`, optionally followed by ` (`,
+/// the build's git commit as 7 to 40 lowercase hex digits, and `)` (reeve D91,
+/// `crates/core/src/systemd/parse.rs`, `names_version`). A `Version` prints exactly that.
 ///
 /// Make it in the app, as a `const`, since `env!` in this crate would read this crate's own
 /// version:
@@ -17,9 +15,6 @@ use crate::args::Usage;
 /// const VERSION: host::Version =
 ///     host::Version::new("herald", env!("CARGO_PKG_VERSION"), option_env!("GIT_SHA"));
 /// ```
-///
-/// A `GIT_SHA` that is set but empty reads as unset. Any other `GIT_SHA` that is not 7 to 40
-/// lowercase hex digits fails the build of a `const`, since reeve would refuse the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     name: &'static str,
@@ -134,6 +129,11 @@ mod tests {
     const PLAIN: Version = Version::new("herald", "0.1.0", None);
     const BLANK: Version = Version::new("herald", "0.1.0", Some(""));
     const SHORT: Version = Version::new("herald", "0.1.0", Some("0123abc"));
+    const FULL: Version = Version::new(
+        "herald",
+        "0.1.0",
+        Some("0123456789abcdef0123456789abcdef01234567"),
+    );
 
     #[test]
     fn the_line_is_the_name_and_version_with_the_commit_when_set() {
@@ -146,23 +146,11 @@ mod tests {
         );
         assert_eq!(BLANK.sha(), None);
         assert_eq!(SHORT.usage().to_string(), "usage: herald [--version]");
-        let full = "f".repeat(40);
-        let full = Version::new("herald", "0.1.0", Some(full.leak()));
-        assert_eq!(
-            full.to_string(),
-            format!("herald 0.1.0 ({})", "f".repeat(40))
-        );
     }
 
     #[test]
     fn reeve_reads_every_line_a_version_prints() {
-        let full: &'static str = "0123456789abcdef0123456789abcdef01234567";
-        for version in [
-            PLAIN,
-            BLANK,
-            SHORT,
-            Version::new("herald", "0.1.0", Some(full)),
-        ] {
+        for version in [PLAIN, BLANK, SHORT, FULL] {
             let printed = format!("{version}\n");
             assert!(
                 names_version(printed.as_bytes(), "herald", "0.1.0"),
