@@ -1,7 +1,7 @@
 //! The app's side of reeve's hosting contract (reeve `docs/design.md`, section 1): what makes a
 //! binary a service reeve can run.
 //!
-//! - [`Command`]: the arguments. No arguments serves, exactly `--version` prints the
+//! - [`Args`]: the arguments. No arguments serves, exactly `--version` prints the
 //!   [`Version`] line, and anything else is the [`Usage`] line and exit 64.
 //! - [`Exit`]: the exit table, 0, 64, 65, 78 and 1, which reeve's unit reads.
 //! - [`Version`]: `<name> <version>[ (<sha>)]`, as reeve's deploy reads `--version`.
@@ -9,8 +9,8 @@
 //!   keeps a panic's message out of the journal.
 //! - `Socket` and `Fallback`: the one listening Unix stream socket systemd passes, refused with a
 //!   `Refusal` otherwise, and in a debug build a port on 127.0.0.1 in its place.
-//! - `Signals`, `ready`, `Listener::serve`, and `Serving::stop` with a `Drain`: from READY=1 to
-//!   the stop, in the order `Listener::serve`'s docs give.
+//! - `Signals`, `ready`, `Socket::serve`, and `Serving::stop` with a `Drain`: from READY=1 to
+//!   the stop, in the order `Socket::serve`'s docs give.
 //! - `Clock`: the wall clock an app injects.
 //!
 //! An app keeps what is its own: each line's text, its errors and where each sits in [`Exit`],
@@ -29,7 +29,8 @@
 //! | `test-support` | no | `journal::capture`, and `ListenAt::socket`, for an app's own tests from its `[dev-dependencies]` |
 //!
 //! A crate that serves nothing, such as an app's core crate that only places its errors in
-//! [`Exit`], takes `default-features = false`.
+//! [`Exit`], takes `default-features = false`, and `features = ["clock"]` if it uses `Clock`, as
+//! herald-core does.
 
 mod args;
 mod exit;
@@ -40,17 +41,16 @@ mod serve;
 mod socket;
 mod version;
 
-pub use args::{Command, Usage};
+pub use args::Args;
 pub use exit::Exit;
 pub use journal::{Journal, Priority, quiet_panics};
 #[cfg(feature = "serve")]
 pub use serve::{Drain, Serving, Signals, ready};
 #[cfg(feature = "serve")]
 pub use socket::{
-    Fallback, LISTEN_FDS, ListenAt, ListenError, Listener, LoopbackPort, NotLoopbackPort, Refusal,
-    Socket,
+    Fallback, LISTEN_FDS, ListenAt, ListenError, LoopbackPort, NotLoopbackPort, Refusal, Socket,
 };
-pub use version::Version;
+pub use version::{Usage, Version};
 
 /// The wall clock, as every part of an app but its entry point reads it: the binary passes
 /// `Arc::new(jiff::Timestamp::now)`, and tests pass a clock they set.

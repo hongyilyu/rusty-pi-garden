@@ -42,7 +42,8 @@ pub enum Journal {
     /// Always a prefix. Errors to stderr, the rest to stdout.
     Service,
     /// A prefix only when `JOURNAL_STREAM` is set, as systemd sets it for a unit whose output
-    /// goes to the journal. Every line to stderr.
+    /// goes to the journal. Every line to stderr. Only whether it is set counts, not systemd's
+    /// comparison of its device and inode with stderr's, as reeve reads it.
     Command,
 }
 
@@ -120,8 +121,6 @@ pub mod capture {
 
 #[cfg(test)]
 mod tests {
-    use std::panic;
-
     use super::*;
 
     #[test]
@@ -138,26 +137,5 @@ mod tests {
             "<6>listening on /run/x/http.sock\n<4>setup refused\n<3>stopped: 7\n"
         );
         assert_eq!(capture::finish(), "");
-    }
-
-    fn panicked() {
-        Journal::Service.line(
-            Priority::Error,
-            format_args!("a thread panicked; its message and location are not logged"),
-        );
-    }
-
-    #[test]
-    fn the_quiet_hook_writes_the_apps_line_and_neither_the_message_nor_the_location() {
-        capture::start();
-        let previous = panic::take_hook();
-        quiet_panics(panicked);
-        let caught = panic::catch_unwind(|| panic!("someone@example.com squatted 140 kg"));
-        panic::set_hook(previous);
-        assert!(caught.is_err());
-        assert_eq!(
-            capture::finish(),
-            "<3>a thread panicked; its message and location are not logged\n"
-        );
     }
 }

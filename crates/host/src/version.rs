@@ -1,7 +1,5 @@
 use std::fmt;
 
-use crate::args::Usage;
-
 /// `<name> <version>`, or `<name> <version> (<sha>)` when the build set a commit.
 ///
 /// reeve reads a release's `--version` as `<service> <version>`, optionally followed by ` (`,
@@ -27,8 +25,9 @@ impl Version {
     ///
     /// # Panics
     ///
-    /// When `sha` is set, not empty, and not 7 to 40 lowercase hex digits. In a `const`, the
-    /// panic is a build error.
+    /// When `sha` is set, not empty, and not 7 to 40 lowercase hex digits. In a `const` item,
+    /// the panic is a build error. Called at run time, it panics when the binary reaches it,
+    /// such as on `--version`, rather than failing the build.
     pub const fn new(
         name: &'static str,
         version: &'static str,
@@ -75,6 +74,18 @@ impl fmt::Display for Version {
             Some(sha) => write!(f, " ({sha})"),
             None => Ok(()),
         }
+    }
+}
+
+/// `usage: <name> [--version]`, the line for [`crate::Args::Usage`]. It answers a person, so it
+/// has no journal priority, and the app writes it to stderr itself. Made by [`Version::usage`],
+/// so it names the binary the version line does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage(&'static str);
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "usage: {} [--version]", self.0)
     }
 }
 

@@ -15,7 +15,9 @@ use std::process::ExitCode;
 pub enum Exit {
     /// 0: a stop on SIGTERM or SIGINT, or `--version`.
     Clean,
-    /// 64, sysexits' `EX_USAGE`: an argument the binary does not take.
+    /// 64, sysexits' `EX_USAGE`: an argument the binary does not take. reeve's unit leaves 64 out
+    /// of `RestartPreventExitStatus=`, so a unit started with a bad argument restarts until
+    /// systemd's start limit. That is reeve's to decide.
     Usage,
     /// 65, sysexits' `EX_DATAERR`: the database's migrations are not this release's. It holds a
     /// migration this release lacks, or another text of one it has.

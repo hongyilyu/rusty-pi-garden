@@ -4,9 +4,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::os::unix::net::UnixListener as StdUnixListener;
 
+use axum::Router;
 use listenfd::ListenFd;
 use socket2::SockRef;
 use tokio::net::UnixListener;
+
+use crate::serve::Serving;
 
 /// The variable systemd passes the sockets in, which every [`Refusal`] names.
 pub const LISTEN_FDS: &str = "LISTEN_FDS";
@@ -167,9 +170,9 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 impl Socket {
-    /// The socket systemd passed this process, or else `fallback`. listenfd unsets
-    /// `LISTEN_FDS` and `LISTEN_PID`, so this runs before any thread starts, and a process the
-    /// service starts does not take them for its own.
+    /// The socket systemd passed this process, or else `fallback`. When `LISTEN_FDS` is a
+    /// number, listenfd unsets it and `LISTEN_PID`, so this runs before any thread starts, and a
+    /// process the service starts does not take the socket for its own.
     ///
     /// What counts as passed is listenfd's reading of the environment. `LISTEN_FDS` unset, `0`,
     /// or not a number, or `LISTEN_PID` naming another process, passes no socket. An unset
@@ -202,9 +205,23 @@ impl Socket {
         }
     }
 
-    /// The socket, listening, and where: the one systemd passed, or a debug build's port.
-    /// Inside a tokio runtime.
-    pub async fn listen(self) -> Result<(Listener, ListenAt), ListenError> {
+    /// Serves `app` on the socket, from the [`Serving`]'s first poll until [`Serving::stop`],
+    /// and says where, for the app's `listening` line: the socket systemd passed, or a debug
+    /// build's port, bound here, so a bind that fails, fails before READY=1. Inside a tokio
+    /// runtime.
+    ///
+    /// The order an app keeps, which reeve's `Type=notify` unit relies on (reeve D66, D93):
+    ///
+    /// 1. The app's router, and whatever else it needs to answer, so a start fails for a
+    ///    release that cannot get that far.
+    /// 2. [`crate::Signals::install`], so neither SIGTERM nor SIGINT can arrive unwatched once
+    ///    systemd sees the service ready.
+    /// 3. `Socket::serve`, then [`crate::ready`], then the app's `listening` line.
+    /// 4. A wait on `&mut serving` beside [`crate::Signals::recv`] and whatever else stops the
+    ///    app, such as a worker's end, which the app supervises itself. The server takes no
+    ///    connection before this first polls it. Until then each waits in the socket's backlog.
+    /// 5. [`Serving::stop`], with the app's [`crate::Drain`].
+    pub async fn serve(self, app: Router) -> Result<(Serving, ListenAt), ListenError> {
         match self.0 {
             Taken::Systemd(listener) => {
                 let at = listener.local_addr().map_err(ListenError::Socket)?;
@@ -216,31 +233,29 @@ impl Socket {
                     .set_nonblocking(true)
                     .map_err(ListenError::Socket)?;
                 let listener = UnixListener::from_std(listener).map_err(ListenError::Socket)?;
-                Ok((Listener(Bound::Unix(listener)), at))
+                Ok((Serving::new(listener, app), at))
             }
             #[cfg(debug_assertions)]
             Taken::Loopback(port) => {
                 let listener = tokio::net::TcpListener::bind(port.addr())
                     .await
                     .map_err(ListenError::Bind)?;
-                Ok((
-                    Listener(Bound::Tcp(listener)),
-                    ListenAt(port.addr().to_string()),
-                ))
+                let at = listener.local_addr().map_err(ListenError::Bind)?;
+                Ok((Serving::new(listener, app), ListenAt(at.to_string())))
             }
         }
     }
 }
 
-/// Why a [`Socket`] could not listen. Neither is the host's setup, so an app exits
-/// [`crate::Exit::Failure`] for both, and systemd tries again.
+/// Why [`Socket::serve`] could not serve on the socket. Neither is the host's setup, so an app
+/// exits [`crate::Exit::Failure`] for both, and systemd tries again.
 #[derive(Debug)]
 pub enum ListenError {
     /// The socket systemd passed could not be served on.
     Socket(io::Error),
-    /// A debug build's port could not be bound, such as one in use. Only a debug build of this
-    /// crate makes one, but the variant is in every build, so an app's match on it builds
-    /// whatever its own debug assertions are.
+    /// A debug build's port could not be bound, such as one in use, or its address read. Only a
+    /// debug build of this crate makes one, but the variant is in every build, so an app's match
+    /// on it builds whatever its own debug assertions are.
     Bind(io::Error),
 }
 
@@ -255,8 +270,8 @@ impl fmt::Display for ListenError {
 
 impl std::error::Error for ListenError {}
 
-/// Where a listener listens, for the app's `listening` line: the socket's path, or a debug
-/// build's address. Only [`Socket::listen`] makes one, from the socket itself, so the line can
+/// Where the server listens, for the app's `listening` line: the socket's path, or a debug
+/// build's address. Only [`Socket::serve`] makes one, from the socket itself, so the line can
 /// quote nothing a request sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenAt(String);
@@ -273,17 +288,6 @@ impl fmt::Display for ListenAt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-/// A listening socket, ready to serve on ([`Listener::serve`]).
-pub struct Listener(pub(crate) Bound);
-
-pub(crate) enum Bound {
-    /// The socket systemd passed.
-    Unix(UnixListener),
-    /// A debug build's own, on 127.0.0.1.
-    #[cfg(debug_assertions)]
-    Tcp(tokio::net::TcpListener),
 }
 
 #[cfg(test)]

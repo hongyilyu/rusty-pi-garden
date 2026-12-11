@@ -1,3 +1,4 @@
+use std::fmt;
 use std::future::{Future, IntoFuture, poll_fn};
 use std::io;
 use std::pin::Pin;
@@ -5,10 +6,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::serve::Listener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
-
-use crate::socket::{Bound, Listener};
 
 /// SIGTERM, which systemd sends to stop the service, and SIGINT, a terminal's Ctrl-C.
 pub struct Signals {
@@ -65,54 +65,17 @@ pub enum Drain {
     AtMost(Duration),
 }
 
-impl Listener {
-    /// Serves `app` on the socket from now until [`Serving::stop`], or until the server fails.
-    ///
-    /// The order an app keeps, which reeve's `Type=notify` unit relies on (reeve D66, D93):
-    ///
-    /// 1. [`Signals::install`], before the socket listens, so neither SIGTERM nor SIGINT can
-    ///    arrive unwatched once systemd sees the service ready.
-    /// 2. [`crate::Socket::listen`], then [`ready`], once everything the service needs to answer
-    ///    has started, so a start fails for a release that cannot get that far.
-    /// 3. [`Listener::serve`], and a wait on [`Signals::recv`] beside whatever else stops the
-    ///    app, such as a worker's end, which the app supervises itself.
-    /// 4. [`Serving::stop`], with the app's [`Drain`].
-    pub fn serve(self, app: Router) -> Serving {
-        // The wait ends on a send, or on the sender dropped unsent, so dropping a `Serving`
-        // without `stop` stops the server too.
-        let (stop, stopping) = oneshot::channel();
-        let stopped = async move {
-            let _ = stopping.await;
-        };
-        let served: Served = match self.0 {
-            Bound::Unix(listener) => Box::pin(
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(stopped)
-                    .into_future(),
-            ),
-            #[cfg(debug_assertions)]
-            Bound::Tcp(listener) => Box::pin(
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(stopped)
-                    .into_future(),
-            ),
-        };
-        Serving {
-            stop,
-            served: Some(served),
-        }
-    }
-}
-
 type Served = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
-/// A server serving, until [`Serving::stop`] ends it.
+/// A server serving, from its first poll until [`Serving::stop`] ends it. [`crate::Socket::serve`]
+/// makes one.
 ///
 /// An app selects on it beside its signals and its workers. Awaited, it resolves only if the
-/// server stops on its own, with the error that stopped it. axum 0.8 documents that its server
-/// never does: it ends only after the stop, and never with an error. So an app's arm for it is
-/// there for the shape of the select, and for a server that fails all the same, not for anything
-/// the app should expect to see.
+/// server stops on its own: with the error that stopped it, or, when it ended without one, an
+/// error that says it stopped on its own. axum 0.8 documents that its server never does: it ends
+/// only after the stop. So an app's arm for it is there for the shape of the select, and maps the
+/// error to [`crate::Exit::Failure`]. A server that stopped while the service still runs is never
+/// a clean exit, which `Restart=on-failure` would leave down.
 pub struct Serving {
     stop: oneshot::Sender<()>,
     /// `None` once it has resolved.
@@ -120,6 +83,27 @@ pub struct Serving {
 }
 
 impl Serving {
+    /// `app` served on `listener`, from the first poll until the stop.
+    pub(crate) fn new<L>(listener: L, app: Router) -> Serving
+    where
+        L: Listener,
+        L::Addr: fmt::Debug,
+    {
+        // The wait ends on a send, or on the sender dropped unsent, so dropping a `Serving`
+        // without `stop` stops the server too.
+        let (stop, stopping) = oneshot::channel();
+        let stopped = async move {
+            let _ = stopping.await;
+        };
+        let served = axum::serve(listener, app)
+            .with_graceful_shutdown(stopped)
+            .into_future();
+        Serving {
+            stop,
+            served: Some(Box::pin(served)),
+        }
+    }
+
     /// Stops taking new connections, lets the requests in progress finish within `drain`, and
     /// returns serve's own result when they finish in time, or `Ok` when the drain runs out.
     pub async fn stop(self, drain: Drain) -> io::Result<()> {
@@ -135,14 +119,18 @@ impl Serving {
 }
 
 impl Future for Serving {
-    type Output = io::Result<()>;
+    type Output = io::Error;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Error> {
         let Some(served) = self.served.as_mut() else {
             return Poll::Pending;
         };
-        let result = std::task::ready!(served.as_mut().poll(cx));
+        let served = std::task::ready!(served.as_mut().poll(cx));
         self.served = None;
-        Poll::Ready(result)
+        Poll::Ready(
+            served
+                .err()
+                .unwrap_or_else(|| io::Error::other("the server stopped on its own")),
+        )
     }
 }
