@@ -133,6 +133,10 @@ fn the_origin_sent_to_is_the_one_bare_host() {
         sent_to(&hosts(&["h.test:8443"])),
         origin("https://h.test:8443")
     );
+    assert_eq!(
+        sent_to(&hosts(&["[::1]:8443"])),
+        origin("https://[::1]:8443")
+    );
     for sent in [
         &[][..],
         &["h.test", "h.test"],
