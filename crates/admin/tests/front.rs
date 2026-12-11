@@ -15,12 +15,8 @@ use axum::http::header::{ALLOW, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, HOST, O
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::routing::{any, get};
 use leptos::nonce::Nonce;
-use support::{Admitted, NO_SCRIPT, Open, assert_gated, body_of, exchange, probe, request};
+use support::{Admitted, NO_SCRIPT, Open, app, assert_gated, body_of, exchange, probe, request};
 use url::Url;
-
-fn origin() -> url::Origin {
-    Url::parse("https://app.test").unwrap().origin()
-}
 
 /// An admin gate whose team is unreachable: a request with no token is refused before any key
 /// fetch, so it never reaches the network.
@@ -29,7 +25,7 @@ fn locked() -> AdminGate {
         panic!("no fetch")
     })
     .unwrap();
-    AdminGate::new(Auth::Cloudflare(team.login("admin")), origin())
+    AdminGate::new(Auth::Cloudflare(team.login("admin")), app())
 }
 
 /// A public router that answers every path it has with where the answer came from.
@@ -101,7 +97,12 @@ fn no_prefix_or_one_that_is_not_a_path_under_the_top_is_refused() {
     const REFUSED: [&[&str]; 5] = [&[], &["/admin/"], &["admin"], &["/"], &[""]];
     for prefixes in REFUSED {
         let refused = std::panic::catch_unwind(|| Covered::new(prefixes));
-        let message = *refused.unwrap_err().downcast::<&str>().unwrap();
+        let payload = refused.unwrap_err();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or(payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
         assert!(message.contains("prefix"), "{prefixes:?}: {message}");
     }
 }
@@ -195,20 +196,21 @@ async fn an_admitted_request_carries_its_pass_and_the_nonce_its_policy_names() {
 async fn an_admin_gates_write_carries_one_write_and_a_read_none() {
     use admin::Grant;
     use support::from_the_app;
-    let gate = AdminGate::new(Auth::Skip, origin());
+    let gate = AdminGate::new(Auth::Skip, app());
     let router = Router::new().fallback(|request: Request| async move {
         let grant = request.extensions().get::<Grant>().unwrap();
-        format!("{} {:?}", grant.take().is_ok(), grant.take().err())
+        let wrote = grant.take().is_ok();
+        // A second take finds the proof spent.
+        assert_eq!(grant.take().unwrap_err(), Refusal::CrossOrigin);
+        if wrote { "wrote" } else { "read" }
     });
     let app = mount(public(), Covered::ADMIN, front(gate, router));
     for (sent, said) in [
-        (
-            from_the_app(Method::POST, "/admin/clients"),
-            "true Some(CrossOrigin)",
-        ),
-        (request(Method::GET, "/admin"), "false Some(CrossOrigin)"),
+        (from_the_app(Method::POST, "/admin/clients"), "wrote"),
+        (request(Method::GET, "/admin"), "read"),
     ] {
         let answer = exchange(&app, sent).await;
+        assert_eq!(answer.status(), StatusCode::OK);
         assert_eq!(body_of(answer).await, said);
     }
 }

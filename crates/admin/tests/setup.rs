@@ -146,6 +146,11 @@ fn the_origin_sent_to_is_the_one_bare_host() {
         &["h%2Etest"],
         &["h.test?x"],
         &["h.test#x"],
+        &["h.te\tst"],
+        &["h.test\t"],
+        &["h.test "],
+        &["h.test:\t443"],
+        &["h_test"],
         &[""],
     ] {
         assert_eq!(sent_to(&hosts(sent)), None, "{sent:?}");

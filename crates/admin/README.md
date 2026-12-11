@@ -66,7 +66,7 @@ The pieces of a save, in the order it runs them:
 1. `read_form(body)`: at most `MAX_FORM`, 4 KiB.
 2. `fields(body, &[...])`: each field exactly once, the first value kept, trimmed with `str::trim`. It names the first field not sent exactly once. The app's columns implement `Field`.
 3. The app's own parse of the values.
-4. `sent_to(headers)`: the `url::Origin` of `https://{Host}`, when the request has exactly one `Host` and it is a bare host and port. A `Host` holding `/`, `\`, `@`, `?`, `#`, or `%` is refused as sent, before the URL parse, which would turn `h.test/` or `@h.test` into `https://h.test`. The parsed Public URL must equal the origin.
+4. `sent_to(headers)`: the `url::Origin` of `https://{Host}`, when the request has exactly one `Host` and it is a bare host and port. A `Host` that holds anything but ASCII letters, digits, `.`, `-`, `:`, `[` and `]` is refused as sent, before the URL parse, which would turn `h.test/`, `@h.test`, or a `Host` with a tab in it into `https://h.test`. The parsed Public URL must equal the origin.
 5. `admit_save(&gate, method, headers)`: the gate built from the form must admit the post as a write.
 
 `Refused<F, E>` is a refusal before the save writes, and `Refused::status()` is its answer's status. A save that passed every check and did not finish answers 503, which is the app's to say. `gate_said(refusal, app)` says a gate's refusal in words, with the `GateField` it is about. `ELSEWHERE` is the sentence for a Public URL that is not `https://{Host}`. The page's markup, its other sentences, and its log lines stay the app's.

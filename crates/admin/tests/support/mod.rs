@@ -5,7 +5,7 @@
 
 use std::convert::Infallible;
 
-use admin::{Gate, HEADERS};
+use admin::Gate;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
@@ -24,11 +24,19 @@ pub fn request(method: Method, path: &str) -> Request {
         .unwrap()
 }
 
-/// A request for `path` by `method`, sent from `https://app.test`.
+/// The app's origin in these tests, which a gate's writes must come from.
+pub const APP: &str = "https://app.test";
+
+/// [`APP`] as an origin.
+pub fn app() -> url::Origin {
+    url::Url::parse(APP).unwrap().origin()
+}
+
+/// A request for `path` by `method`, sent from [`APP`].
 pub fn from_the_app(method: Method, path: &str) -> Request {
     let mut sent = request(method, path);
     sent.headers_mut()
-        .insert(ORIGIN, HeaderValue::from_static("https://app.test"));
+        .insert(ORIGIN, HeaderValue::from_static(APP));
     sent
 }
 
@@ -56,10 +64,20 @@ pub async fn body_of(answer: Response) -> String {
 pub const NO_SCRIPT: &str =
     "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// Asserts that `answer` carries [`HEADERS`] and a CSP, and returns the CSP.
+/// The five headers every gated answer carries beside its CSP, as the apps send them.
+pub const GATED: [(&str, &str); 5] = [
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "same-origin"),
+    ("cross-origin-resource-policy", "same-origin"),
+    ("x-frame-options", "DENY"),
+];
+
+/// Asserts that `answer` carries each of [`GATED`], once, and a CSP, and returns the CSP.
 pub fn assert_gated(answer: &Response) -> String {
-    for (name, value) in HEADERS {
-        assert_eq!(answer.headers().get(&name), Some(&value), "{name}");
+    for (name, value) in GATED {
+        let sent: Vec<_> = answer.headers().get_all(name).iter().collect();
+        assert_eq!(sent, [value], "{name}");
     }
     let policy = answer.headers().get(CONTENT_SECURITY_POLICY);
     policy.expect("a CSP").to_str().unwrap().to_owned()

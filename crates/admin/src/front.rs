@@ -47,8 +47,9 @@ pub trait Gate: Send + Sync + 'static {
 pub struct Grant(Arc<Mutex<Option<Write>>>);
 
 impl Grant {
-    /// The write's proof, once. A grant with none, as a read's has, or one already taken, is
-    /// [`Refusal::CrossOrigin`]: a write that no gate checked for its origin.
+    /// The write's proof, once. A read's grant holds none, and a write that reached a handler
+    /// through a read's grant is one no gate checked for its origin, so it is
+    /// [`Refusal::CrossOrigin`]. A grant already taken is spent, and is refused the same way.
     pub fn take(&self) -> Result<Write, Refusal> {
         self.0
             .lock()
@@ -230,7 +231,7 @@ impl Csp {
 /// `answer` with [`HEADERS`] and `csp`, each in place of any header of its name. A 404 loses the
 /// `Allow` header axum's method router adds to a path by a method its route does not take, so
 /// every miss looks alike.
-pub(crate) fn with_headers(mut answer: Response, csp: HeaderValue) -> Response {
+fn with_headers(mut answer: Response, csp: HeaderValue) -> Response {
     let missed = answer.status() == StatusCode::NOT_FOUND;
     let headers = answer.headers_mut();
     if missed {
@@ -316,10 +317,8 @@ impl<G: Gate> Front<G> {
             Ok(pass) => {
                 request.extensions_mut().insert(pass);
                 dressed(request, self.csp, |request| async move {
-                    match self.router.clone().oneshot(request).await {
-                        Ok(answer) => answer,
-                        Err(never) => match never {},
-                    }
+                    let Ok(answer) = self.router.clone().oneshot(request).await;
+                    answer
                 })
                 .await
             }
@@ -340,8 +339,9 @@ async fn answer<G: Gate>(State(front): State<Arc<Front<G>>>, request: Request) -
 }
 
 /// What a front, and the setup page, do with a request they answer: a fresh [`Nonce`] in its
-/// extensions, a HEAD made its GET, so the answer's length is the GET's, the answer read whole,
-/// and [`HEADERS`] with `csp` for that nonce. The router that called them drops a HEAD's body.
+/// extensions, a HEAD made its GET, so the answer's length is the GET's, the answer read whole
+/// when its length is not known, and [`HEADERS`] with `csp` for that nonce. The router that
+/// called them drops a HEAD's body.
 pub(crate) async fn dressed<Answering, Answered>(
     mut request: Request,
     csp: Csp,
@@ -363,8 +363,9 @@ where
 /// `public` with `front` in front of every path `covered` names: an outer router with no
 /// routes, whose fallback sends a covered request to `front` and any other to `public`
 /// untouched, so the front sees every request before `public` picks a route. The fallback is a
-/// handler, which axum wraps in a method router, so every answer gets its length and a HEAD's
-/// body is dropped, the front's included.
+/// handler, which axum wraps in a method router, so a HEAD's body is dropped, and an answer whose
+/// body has a known size gets its length. Every covered answer has one, since the front reads a
+/// body of unknown length whole.
 pub fn mount<G: Gate>(public: Router, covered: Covered, front: Front<G>) -> Router {
     Router::new()
         .fallback(gated::<G>)
@@ -385,8 +386,6 @@ async fn gated<G: Gate>(State(mounted): State<Arc<Mounted<G>>>, request: Request
     if mounted.covered.covers(request.uri().path()) {
         return mounted.front.answer(request).await;
     }
-    match mounted.public.clone().oneshot(request).await {
-        Ok(answer) => answer,
-        Err(never) => match never {},
-    }
+    let Ok(answer) = mounted.public.clone().oneshot(request).await;
+    answer
 }

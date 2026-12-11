@@ -225,6 +225,9 @@ async fn a_site_at_the_top_serves_its_bundle_under_pkg() {
     let page = body_of(exchange(&app, request(Method::GET, "/admin")).await).await;
     assert!(page.contains("\"/pkg/app.js\""), "{page}");
     assert!(!page.contains("/admin/pkg/"), "{page}");
+    // A site at the top has no `<root>/` to send to its root.
+    let top = exchange(&app, request(Method::GET, "/")).await;
+    assert_ne!(top.status(), StatusCode::PERMANENT_REDIRECT);
 }
 
 #[tokio::test]
@@ -283,8 +286,7 @@ fn a_missing_empty_or_odd_bundle_file_is_named_with_the_folder() {
 }
 
 #[test]
+#[should_panic(expected = "root")]
 fn a_root_with_a_trailing_slash_is_refused() {
-    let refused = std::panic::catch_unwind(|| Site::new("app", Path::new("site"), "/admin/"));
-    let message = *refused.unwrap_err().downcast::<&str>().unwrap();
-    assert!(message.contains("root"), "{message}");
+    let _ = Site::new("app", Path::new("site"), "/admin/");
 }

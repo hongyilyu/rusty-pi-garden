@@ -68,7 +68,8 @@ impl Serving {
     /// for it: when it succeeds, the other save returns `Ok` and its own `build` never runs, and
     /// when it fails, the other save runs its own. A failed build leaves no router, so a save
     /// again tries again. It may leave the settings row written, so `build` must be one a save
-    /// can run again: it inserts the row, or reads the one already there.
+    /// can run again: it inserts the row, or reads the one already there. A save whose build
+    /// failed answers 503: it passed every check, and did not finish.
     pub async fn start<E, Build, Built>(&self, build: Build) -> Result<(), E>
     where
         Build: FnOnce() -> Built,
@@ -116,10 +117,8 @@ async fn dispatch<P: Page>(State(setup): State<Arc<Setup<P>>>, request: Request)
         }
         None => &setup.waiting,
     };
-    match router.clone().oneshot(request).await {
-        Ok(answer) => answer,
-        Err(never) => match never {},
-    }
+    let Ok(answer) = router.clone().oneshot(request).await;
+    answer
 }
 
 /// The most of a form [`read_form`] reads, in bytes. A real setup form is a few hundred bytes
@@ -206,11 +205,13 @@ pub fn one<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a HeaderVa
 
 /// `https://{Host}`, the origin the request was sent to, when its one `Host` is a bare host and
 /// port: through the tunnel, the hostname the browser asked for. `None` for no `Host`, two, or
-/// one that holds anything but a host and a port. The `Host` is read as sent, before the URL
-/// parse, which would turn `h.test/`, `@h.test`, `h.test\` and `h%2Etest` into `https://h.test`.
+/// one that holds anything but ASCII letters, digits, `.`, `-`, `:`, `[` and `]`, the bytes a host
+/// and a port are written in. The `Host` is read as sent, before the URL parse, which would turn
+/// `h.test/`, `@h.test`, `h.te<TAB>st`, `h.test ` and `h%2Etest` into `https://h.test`.
 pub fn sent_to(headers: &HeaderMap) -> Option<Origin> {
     let host = one(headers, &HOST)?.to_str().ok()?;
-    if host.is_empty() || host.contains(['/', '\\', '@', '?', '#', '%']) {
+    let authority = |byte: u8| byte.is_ascii_alphanumeric() || b".-:[]".contains(&byte);
+    if host.is_empty() || !host.bytes().all(authority) {
         return None;
     }
     Some(Url::parse(&format!("https://{host}")).ok()?.origin())
@@ -246,8 +247,7 @@ pub enum Refused<F, E> {
 impl<F, E> Refused<F, E> {
     /// 400 for the form's own fault, 403 for a Public URL that is not where the page was sent,
     /// and the gate's own status for its refusals, as behind the front: 403 for another origin,
-    /// 401 for the login, 503 for the keys. A save that passed every check and did not finish,
-    /// as when [`Serving::start`] returns its build's error, is 503, which is the app's to say.
+    /// 401 for the login, 503 for the keys.
     pub fn status(&self) -> StatusCode {
         match self {
             Refused::Unreadable | Refused::Field(_) | Refused::Invalid(_) => {
